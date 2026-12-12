@@ -941,6 +941,13 @@ impl Mixer {
             if m.up.is_q() {
                 m.up = MixW::Bf16(Bf16::load(w, up, rank, d)?);
             }
+            // and a quantised inject with them: the bf16 path reads all three as bf16 (a UD-IQ2_XXS file keeps the
+            // inject in Q8_0 beside down and up the kernels lack, and the bf16 path panicked on it, Reddit 12 Dec)
+            if let Some(n) = inj
+                && m.inj.as_ref().is_some_and(MixW::is_q)
+            {
+                m.inj = Some(MixW::Bf16(Bf16::load(w, n, d, hc)?));
+            }
         }
         Ok(m)
     }

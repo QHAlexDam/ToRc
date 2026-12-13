@@ -83,6 +83,19 @@ ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF (experts IQ2_XXS, IQ3_XXS and IQ3_S, attentio
 | CPU, 16 threads | 108 / 19.5 | 107 / 19.6 | 107 / 19.1 | 104 / 18.8 | 101 / 19.3 | 94.6 / 18.2 |
 | llama.cpp (CPU, 16 threads) | 97.8 / 20.4 | 99.1 / 20.1 | 97.4 / 19.2 | 92.6 / 18.5 | 85.8 / 18.1 | 74.5 / 17.7 |
 
+## Qwen4-35B-A3B UD-IQ2_XXS
+
+Unsloth's UD-IQ2_XXS GGUF (two parts, 23.4 GB), converted with `torc convert-gguf`. Tuned with Auto-tune for each
+row (on the CPU it kept the defaults; with the NPU it chose blocks of 256). It needs 0.1.15 or later: 0.1.14 stops at
+the first token on this file.
+
+**One Snapdragon X mini PC: X1-26-100 (8 Oryon cores), 32 GB, Hexagon NPU, Adreno X1-45**
+
+| | short | 1k | 4k | 8k | 16k | 32k |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU | 81.4 / 25.6 | 82.2 / 25.4 | 78.5 / 24.3 | 76.4 / 24.0 | 73.0 / 23.3 | 69.0 / 22.3 |
+| CPU + NPU | 86.9 / 25.9 | 87.8 / 25.1 | 85.1 / 24.8 | 78.2 / 23.7 | 80.0 / 23.0 | 75.1 / 22.7 |
+
 ## Qwen3.8 Flash Next on two boxes!!! (IQ4_NL)
 
 Read / write, tokens per second. A 107 GB model on two mini PCs with 64 GB of RAM between them: the experts that

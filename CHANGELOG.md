@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.15 (13 December 2026)
+
+**Two fixes: Unsloth's UD-IQ2_XXS Qwen4 runs, and the app finds a vision file the way a download leaves it**
+
+- **Unsloth's Qwen4-35B-A3B UD-IQ2_XXS now runs.** 0.1.14 loaded it and then stopped at the first token with
+  `mixer blk.0.hc_attn_inject.weight: quantized, not bf16`. In this file the mixer's down and up matrices are in a type
+  ToRc has no mixer kernel for, so they were turned into BF16, but the inject matrix beside them was left in Q8_0 and
+  the BF16 path could not read it. Now all three go to BF16. The answers match 0.1.14 run with `TORC_MIX=bf16`, which
+  works round it on 0.1.14. On one Snapdragon X box the file reads a 1k-token prompt at 82 tokens a second and writes
+  at 25.
+- **The desktop app finds the vision file one folder up.** A Hugging Face repo keeps the mmproj file at the top and
+  each quantisation in its own folder, and the app only looked beside the model. It now also looks in the folder
+  above: a vision file named after the model, or, when that folder is named after the model and holds no model of its
+  own, its vision file (F16 first). The load page says where it looked.
+- PERFORMANCE.md has a section for Qwen4-35B-A3B UD-IQ2_XXS on a Snapdragon X box.
+- Thanks to mirh on Reddit, who reported both.
+
 ## 0.1.14 (11 December 2026)
 
 **Faster IQ models on ARM and x86, gpt-oss faster on ARM, and the GSQ-RCO Qwen4 now runs** :)

@@ -46,7 +46,8 @@ function openLoader() {
     'Reads pictures, with the vision file beside the model',
     visionTick,
     'Some models ship a second file, an mmproj GGUF, that turns a picture into something the model can read. Put ' +
-      'it in the same folder as the model and tick this, and the Image button attaches pictures (JPEG or PNG) to ' +
+      'it in the same folder as the model (or leave it at the top of a downloaded repo, one folder up) and tick ' +
+      'this, and the Image button attaches pictures (JPEG or PNG) to ' +
       'a message. Pictures take memory and a few seconds each to read. One machine only, for now.',
   );
   // which vision file the chosen model has, said beside the tick; none (or two machines) greys it out
@@ -57,11 +58,20 @@ function openLoader() {
     const input = visionTick.querySelector('input');
     input.disabled = !found || two;
     visionTick.classList.toggle('off', input.disabled);
+    // the model's folder, to say where it looked; a vision file from the folder above says so
+    const folderOf = (file) => {
+      const s = String(file);
+      return s.slice(0, Math.max(0, s.lastIndexOf('/'), s.lastIndexOf('\\')));
+    };
+    const where = path ? folderOf(path) : '';
+    const above = found && folderOf(found) !== where ? ' (folder above)' : '';
     const text = two
       ? 'One machine only for now: clear Second machine to use it'
       : found
-        ? `Reads pictures, with ${baseName(found)}`
-        : 'No vision file (mmproj) beside this model';
+        ? `Reads pictures, with ${baseName(found)}${above}`
+        : path
+          ? `No vision file (mmproj GGUF) in ${where} or the folder above: put it next to the model`
+          : 'No vision file (mmproj) beside this model';
     if (hint) hint.textContent = text;
   };
   visionFor(s.lastModel);

@@ -855,31 +855,91 @@ fn open_file(file: &str) -> Value {
 /// The vision file (an mmproj GGUF) for a model, from the model's own folder. Many models can share a folder, and a
 /// vision file read by a model it was not trained with gives nonsense, so it has to be recognisably that model's: one
 /// whose name holds the model's own name (`mmproj-Qwen3.6-35B-A3B-F16.gguf` for `qwen3.6-35b-a3b-q4_0.torc`), or the
-/// only one in a folder that holds only that model.
+/// only one in a folder that holds only that model. Failing that, the folder above, the way a Hugging Face repo is
+/// laid out (`Qwen4-35B-A3B-GGUF/mmproj-F16.gguf` above `Qwen4-35B-A3B-GGUF/UD-IQ2_XXS/<model>`): there a vision file
+/// named after the model, or any when that folder itself is named after the model and holds no model of its own.
 fn vision_file(model: &str) -> Option<PathBuf> {
     let model = Path::new(model);
     let dir = model.parent()?;
+    let core = model_core(&lower_name(model));
+    vision_beside(dir, &core).or_else(|| vision_above(dir.parent()?, &core))
+}
+
+fn lower_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+}
+
+fn alnum(s: &str) -> String {
+    s.chars().filter(char::is_ascii_alphanumeric).collect()
+}
+
+/// The files in a folder (not its folders), and the vision files among them, sorted
+fn folder_files(dir: &Path) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
     let files: Vec<PathBuf> =
         std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
-    let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    let mut vision: Vec<&PathBuf> =
-        files.iter().filter(|p| lower(p).contains("mmproj") && lower(p).ends_with(".gguf")).collect();
-    vision.sort();
-    let core = model_core(&lower(model));
-    let alnum = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).collect::<String>();
-    if !core.is_empty()
-        && let Some(v) = vision.iter().find(|v| alnum(&lower(v)).contains(&core))
-    {
-        return Some((*v).clone());
-    }
-    let models = files
+    let mut vision: Vec<PathBuf> = files
         .iter()
         .filter(|p| {
-            let n = lower(p);
+            let n = lower_name(p);
+            n.contains("mmproj") && n.ends_with(".gguf")
+        })
+        .cloned()
+        .collect();
+    vision.sort();
+    Some((files, vision))
+}
+
+/// How many model files (not vision files) a folder holds
+fn model_count(files: &[PathBuf]) -> usize {
+    files
+        .iter()
+        .filter(|p| {
+            let n = lower_name(p);
             !n.contains("mmproj") && (n.ends_with(".torc") || n.ends_with(".gguf"))
         })
-        .count();
-    (models == 1 && vision.len() == 1).then(|| vision[0].clone())
+        .count()
+}
+
+fn named_after(vision: &[PathBuf], core: &str) -> Option<PathBuf> {
+    if core.is_empty() {
+        return None;
+    }
+    vision.iter().find(|v| alnum(&lower_name(v)).contains(core)).cloned()
+}
+
+fn vision_beside(dir: &Path, core: &str) -> Option<PathBuf> {
+    let (files, vision) = folder_files(dir)?;
+    if let Some(v) = named_after(&vision, core) {
+        return Some(v);
+    }
+    (model_count(&files) == 1 && vision.len() == 1).then(|| vision[0].clone())
+}
+
+/// The folder above the model's: a vision file named after the model, or, in a folder named after the model with no
+/// model of its own (a repo's top, its quantisations in folders below), its vision file, F16 first when there are
+/// several
+fn vision_above(up: &Path, core: &str) -> Option<PathBuf> {
+    if core.is_empty() {
+        return None;
+    }
+    let (files, vision) = folder_files(up)?;
+    if let Some(v) = named_after(&vision, core) {
+        return Some(v);
+    }
+    if model_count(&files) > 0 || !alnum(&lower_name(up)).contains(core) {
+        return None;
+    }
+    let rank = |p: &PathBuf| {
+        let n = lower_name(p);
+        if n.contains("bf16") {
+            1
+        } else if n.contains("f16") {
+            0
+        } else {
+            2
+        }
+    };
+    vision.iter().min_by_key(|p| rank(p)).cloned()
 }
 
 /// A model file's name without its quantisation and extension, letters and digits only: `qwen3.6-35b-a3b-q4_0.torc`
@@ -1306,6 +1366,36 @@ mod tests {
             name(vision_file(&own.join("model.gguf").display().to_string())).as_deref(),
             Some("mmproj-F16.gguf")
         );
+        // a Hugging Face repo's layout: the vision files at the top, the quantisation in a folder below (Reddit, mirh)
+        let repo = dir.join("Qwen4-35B-A3B-GGUF");
+        let quant = repo.join("UD-IQ2_XXS");
+        std::fs::create_dir_all(&quant).unwrap();
+        for f in ["mmproj-BF16.gguf", "mmproj-F16.gguf", "mmproj-F32.gguf", "README.md"] {
+            std::fs::write(repo.join(f), b"").unwrap();
+        }
+        for f in ["Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", "Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf"] {
+            std::fs::write(quant.join(f), b"").unwrap();
+        }
+        std::fs::write(quant.join("qwen4-35b-a3b-ud-iq2_xxs.torc"), b"").unwrap();
+        let in_quant = |m: &str| name(vision_file(&quant.join(m).display().to_string()));
+        assert_eq!(in_quant("qwen4-35b-a3b-ud-iq2_xxs.torc").as_deref(), Some("mmproj-F16.gguf"));
+        assert_eq!(in_quant("Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf").as_deref(), Some("mmproj-F16.gguf"));
+        // a shared models folder above is not the model's own: a vision file there with no model name is not taken
+        let shared = dir.join("models");
+        let sub = shared.join("Qwen4-35B-A3B");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(shared.join("mmproj-F16.gguf"), b"").unwrap();
+        std::fs::write(sub.join("qwen4-35b-a3b-q4_k_m.gguf"), b"").unwrap();
+        assert_eq!(name(vision_file(&sub.join("qwen4-35b-a3b-q4_k_m.gguf").display().to_string())), None);
+        // but one named after the model is
+        std::fs::write(shared.join("mmproj-Qwen4-35B-A3B-BF16.gguf"), b"").unwrap();
+        assert_eq!(
+            name(vision_file(&sub.join("qwen4-35b-a3b-q4_k_m.gguf").display().to_string())).as_deref(),
+            Some("mmproj-Qwen4-35B-A3B-BF16.gguf")
+        );
+        // a repo-named folder that holds a model of its own is that model's, not the one below
+        std::fs::write(repo.join("Qwen4-35B-A3B-Q8_0.gguf"), b"").unwrap();
+        assert_eq!(in_quant("qwen4-35b-a3b-ud-iq2_xxs.torc"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

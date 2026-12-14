@@ -1066,6 +1066,10 @@ impl Fattn {
             None => 0.0f32,
         };
         for p in 0..pages {
+            // an empty page (post: -inf, sum 0, values unwritten) would add e x 0: skipped, the same bits
+            if unsafe { parts.stat(p, j, h)[0] } == f32::NEG_INFINITY {
+                continue;
+            }
             let (st, acc) = unsafe { (parts.stat(p, j, h), parts.acc(p, j, h)) };
             let e = expf(st[0] - top);
             total = e.mul_add(st[1], total);
@@ -1138,8 +1142,9 @@ impl Fattn {
         let post = |s: usize, row: &mut [f32]| {
             let (j, g) = slot(s);
             let p = stat(j, g);
-            // a slot with nothing to see here leaves its weighted values at 0
-            acc(j, g).fill(0.0);
+            // a slot with nothing to see here is marked empty (largest score -inf, sum 0) and its weighted values are
+            // left unwritten: combine skips an empty page, which added nothing (e x 0 to each sum). Under QSA most of a
+            // long context's pages are empty for a token, and zeroing them was most of the core's memory traffic
             let Some((from, to)) = seen(j) else {
                 p[0] = f32::NEG_INFINITY;
                 p[1] = 0.0;
@@ -1179,6 +1184,8 @@ impl Fattn {
                     return;
                 }
             }
+            // the weighted values start at 0 for a slot that sees something
+            acc(j, g).fill(0.0);
             let (m, l) = weights(row, len, to, &kv.v_scales()[base..base + len]);
             p[0] = m;
             p[1] = l;

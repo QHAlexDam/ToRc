@@ -1377,7 +1377,43 @@ pub fn hc_mix(
                 br[k] = to_bf16(xr[k]);
             }
         };
-        crate::pool::par_for(nt * hc, &norm);
+        if hc <= 8 && nt > 1 {
+            // a prompt block: one item per token, its streams' sums of squares run side by side. norm_gg's f64 sum is
+            // one long chain of dependent adds (about 4 cycles each), so a single stream waits on itself; hc chains at
+            // once hide that latency. Each stream's sum is still its own, in index order, so the bits are norm_gg's
+            let tok = |jj: usize| {
+                let base = (t0 + jj) * d;
+                let mut ss = [0.0f64; 8];
+                for k in 0..dm {
+                    for (s, acc) in ss.iter_mut().enumerate().take(hc) {
+                        let v = res[base + s * dm + k];
+                        *acc += (v * v) as f64;
+                    }
+                }
+                for (s, &acc) in ss.iter().enumerate().take(hc) {
+                    let o = base + s * dm;
+                    // SAFETY: item jj owns token t0 + jj's streams in xn and in b
+                    let (xr, br) = unsafe { (xp.slice(o, dm), bp.slice(o, dm)) };
+                    let scale = 1.0f32 / ((acc / dm as f64) as f32 + eps).sqrt();
+                    let wn = &mx.norm[s * dm..(s + 1) * dm];
+                    for k in 0..dm {
+                        xr[k] = res[o + k] * scale * wn[k];
+                    }
+                    if let Some(qp) = &qp {
+                        let sb = dm / 32;
+                        // SAFETY: item jj owns token jj's blocks
+                        kernels::mix::quantize(xr, unsafe { qp.slice(jj * (d / 32) + s * sb, sb) });
+                    } else {
+                        for k in 0..dm {
+                            br[k] = to_bf16(xr[k]);
+                        }
+                    }
+                }
+            };
+            crate::pool::par_for(nt, &tok);
+        } else {
+            crate::pool::par_for(nt * hc, &norm);
+        }
     }
     prof.lap(0);
     let inv = 1.0f32 / hc as f32;

@@ -333,6 +333,27 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// sigmoid on four floats: 1 / (1 + exp(-x)) with Cephes' expf (x / ln 2 rounded, the remainder in two parts, a
+/// degree-5 polynomial), within 3e-7 of the scalar one. For a mixer whose products came from the NPU (hc_mix).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn sigmoid4(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is baseline on aarch64
+    unsafe {
+        let x = vminq_f32(vmaxq_f32(vnegq_f32(x), vdupq_n_f32(-87.0)), vdupq_n_f32(87.0));
+        let n = vrndnq_f32(vmulq_n_f32(x, std::f32::consts::LOG2_E));
+        let r = vfmsq_n_f32(vfmsq_n_f32(x, n, 0.693_359_4), n, -2.121_944_4e-4);
+        let mut p = vdupq_n_f32(1.987_569_1e-4);
+        for c in [1.398_2e-3, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 0.5] {
+            p = vfmaq_f32(vdupq_n_f32(c), p, r);
+        }
+        let e = vaddq_f32(vfmaq_f32(r, p, vmulq_f32(r, r)), vdupq_n_f32(1.0));
+        let pow = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127))));
+        vdivq_f32(vdupq_n_f32(1.0), vfmaq_f32(vdupq_n_f32(1.0), e, pow))
+    }
+}
+
 /// A bf16 matrix: the file's own (by name, read in place), or one made here (the MTP block's Q8_0 mixers, converted).
 pub struct Bf16 {
     name: String,
@@ -1368,6 +1389,10 @@ pub fn hc_mix(
     bufs.inj.resize(n * hc, 0.0);
     let eps = h.eps;
     let mut prof = crate::Laps::start(&HC_NS);
+    // whether this block's up product came from the NPU: its gate then runs the vector sigmoid (the block is already
+    // off the CPU path's bits)
+    #[allow(unused_mut, unused_variables, unused_assignments)]
+    let mut from_npu = false;
     // the quantised mixers (not TORC_MIX=exact): each stream's blocks for down are made in the norm's own item, giving
     // one pool sweep instead of two, and there is no bf16 copy (only the bf16 mixers read b). TORC_HC_FUSEQ=0 keeps the
     // two sweeps
@@ -1535,6 +1560,7 @@ pub fn hc_mix(
             }
             // the up product on the NPU too when the down went there (lo in f32, not requantised)
             let npu_up = npu_down && npu_mix(w, &mx.up, &bufs.lo[t0 * rank..n * rank], &mut bufs.g[t0 * d..n * d], nt);
+            from_npu = npu_up;
             if !npu_up {
                 let mut lq = crate::scratch::buf::<BlockX>("hc.mixlo", nt * nbr);
                 quantize(&bufs.lo[t0 * rank..n * rank], &mut lq);
@@ -1578,6 +1604,22 @@ pub fn hc_mix(
         // SAFETY: item i owns positions c0..c1 of token j's row
         let o = unsafe { mp.slice(j * dm + c0, c1 - c0) };
         let (xj, gj) = (&xn[j * d..(j + 1) * d], &g[j * d..(j + 1) * d]);
+        #[cfg(target_arch = "aarch64")]
+        if from_npu && (c1 - c0).is_multiple_of(4) {
+            // SAFETY: NEON is baseline on aarch64; every load and store is inside the slices indexed just below
+            unsafe {
+                use std::arch::aarch64::*;
+                for k in (c0..c1).step_by(4) {
+                    let mut acc = vmulq_f32(vld1q_f32(xj[k..].as_ptr()), sigmoid4(vld1q_f32(gj[k..].as_ptr())));
+                    for s in 1..hc {
+                        let (x, gg) = (&xj[s * dm + k..s * dm + k + 4], &gj[s * dm + k..s * dm + k + 4]);
+                        acc = vfmaq_f32(acc, vld1q_f32(x.as_ptr()), sigmoid4(vld1q_f32(gg.as_ptr())));
+                    }
+                    vst1q_f32(o[k - c0..k - c0 + 4].as_mut_ptr(), vmulq_n_f32(acc, inv));
+                }
+            }
+            return;
+        }
         for k in c0..c1 {
             let mut acc = xj[k] * sigmoid(gj[k]);
             for s in 1..hc {
@@ -1917,6 +1959,26 @@ pub(crate) mod x86 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ARM: the vector sigmoid stays within 3e-7 of the scalar one, from deep saturation to deep saturation.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn sigmoid4_is_close() {
+        use std::arch::aarch64::*;
+        let mut worst = 0.0f32;
+        let mut x = -100.0f32;
+        while x < 100.0 {
+            let xs = [x, x + 0.013, x + 0.029, x + 0.041];
+            let mut got = [0.0f32; 4];
+            // SAFETY: NEON is baseline on aarch64; four floats in, four out
+            unsafe { vst1q_f32(got.as_mut_ptr(), sigmoid4(vld1q_f32(xs.as_ptr()))) };
+            for i in 0..4 {
+                worst = worst.max((got[i] - sigmoid(xs[i])).abs());
+            }
+            x += 0.0537;
+        }
+        assert!(worst < 3e-7, "worst {worst}");
+    }
 
     /// ARM: a block through bf16_mm (tiled long rows, two-by-three tiles, short rows by pairs) gives every (row, token)
     /// dot_bf16_dbl's bits: leftover tokens, a row without a partner, columns past the last 8, the mixer shapes.

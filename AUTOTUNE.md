@@ -36,7 +36,7 @@ nothing:
 | Gemma 4 | 512 | measured | no |
 | gpt-oss | 512 | not measured (its experts' work is split by block size alone) | no |
 
-With no tune file each engine reads with its rule above, as it always has, so an untuned model runs as before.
+With no tune file each engine reads with its rule above, as it always has, so an untuned model runs as before. A tuned block is kept with the rule it was measured from: when a later build has another rule for the model and layout, the old tuned block is passed over and the new rule reads until `torc-tune` runs again (a block tuned on an older engine otherwise holds a faster one back).
 
 One more value is learned by the server rather than by `torc-tune`: with the GPU tier on, the GPU's share of each
 block's attention, measured on the first long prompts and kept in the same file (GUIDE, Making it fast).

@@ -50,7 +50,14 @@ pub fn chosen() -> Value {
     let s = crate::switches::given;
     json!({
         // TORC_BLOCK=0 counts as not set (tune::block)
-        "block": by(crate::switches::num::<usize>("TORC_BLOCK").is_some_and(|b| b > 0), "block", crate::tune::reads_block()),
+        // a block tuned from another rule is passed over (tune::tuned_block), and then the rule is what chose it
+        "block": if crate::switches::num::<usize>("TORC_BLOCK").is_some_and(|b| b > 0) {
+            "switch"
+        } else if crate::tune::reads_block() && crate::tune::tuned_block().is_some() {
+            "tuned"
+        } else {
+            "default"
+        },
         "guided": by(s("TORC_NPU_GUIDED"), "guided", true),
         "pin": by(s("TORC_PIN"), "pin", !cfg!(target_os = "linux")),
         "decode_threads": by(s("TORC_DECODE_THREADS"), "decode_threads", true),

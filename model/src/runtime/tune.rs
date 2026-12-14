@@ -196,12 +196,30 @@ pub fn block_rule() -> usize {
     }
 }
 
-/// The prompt block a server reads with: TORC_BLOCK, else the tuned value, else the rule.
+/// The tuned block in a tune file's contents `v` for the layout `lay`, if it still stands: torc-tune keeps the rule it
+/// climbed from beside the value, and a value measured from another rule is from an engine that read differently
+/// (the Qwen4 block tuned as 256 on 0.1.15's NPU set held a later build at 256 when it read 24% faster at 2048), so
+/// it is passed over until torc-tune runs again. An entry without a rule (read in from another machine) stands.
+fn tuned_block_in(v: &Value, lay: &str, rule: usize) -> Option<usize> {
+    let e = v.get(lay)?.get("block")?;
+    let b = e.get("value")?.as_u64().filter(|&b| b > 0)? as usize;
+    match e.get("rule").and_then(Value::as_u64) {
+        Some(r) if r as usize != rule => None,
+        _ => Some(b),
+    }
+}
+
+/// The prompt block a server reads with: TORC_BLOCK, else the tuned value if it was measured from today's rule
+/// (tuned_block_in), else the rule.
 pub fn block() -> usize {
-    crate::switches::num("TORC_BLOCK")
-        .filter(|&b: &usize| b > 0)
-        .or_else(|| get("block").map(|b| b as usize).filter(|&b| b > 0))
-        .unwrap_or_else(block_rule)
+    crate::switches::num("TORC_BLOCK").filter(|&b: &usize| b > 0).or_else(tuned_block).unwrap_or_else(block_rule)
+}
+
+/// The tuned block that stands for this layout and today's rule, if any (tuned_block_in), for block() and for the
+/// settings report's "what chose it".
+pub fn tuned_block() -> Option<usize> {
+    static T: OnceLock<Value> = OnceLock::new();
+    tuned_block_in(T.get_or_init(read), &layout(), block_rule())
 }
 
 #[cfg(test)]
@@ -227,5 +245,23 @@ mod pair_tests {
         assert_eq!(pair_value_in(&v, "two-npu", "pin", mc, true), None);
         assert_eq!(pair_value_in(&v, "two-npu", "decode_threads", mc, true), None);
         assert_eq!(pair_value_in(&v, "two-cpu", "guided", mc, true), None);
+    }
+
+    /// A tuned block stands only against the rule it was measured from.
+    #[test]
+    fn a_block_tuned_from_another_rule_is_passed_over() {
+        let v = json!({
+            "one-npu": {"block": {"value": 256, "rule": 256}},
+            "one-cpu": {"block": {"value": 1024, "rule": 512}},
+            "two-cpu": {"block": {"value": 128}},
+            "two-npu": {"block": {"value": 0, "rule": 128}},
+        });
+        assert_eq!(tuned_block_in(&v, "one-npu", 256), Some(256));
+        assert_eq!(tuned_block_in(&v, "one-npu", 2048), None);
+        assert_eq!(tuned_block_in(&v, "one-cpu", 512), Some(1024));
+        // no rule kept (read in from another machine): it stands; a zero or a missing entry is none
+        assert_eq!(tuned_block_in(&v, "two-cpu", 512), Some(128));
+        assert_eq!(tuned_block_in(&v, "two-npu", 128), None);
+        assert_eq!(tuned_block_in(&v, "one-gpu", 512), None);
     }
 }

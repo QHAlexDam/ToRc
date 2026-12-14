@@ -475,6 +475,16 @@ pub fn q_mm(w: &Weights, m: &MixW, x: &[kernels::mix::BlockX], y: &mut [f32], n:
     q_mm_on(w.need(name).expect("mixer tensor").data, *ty, *rows, *cols, *rb, x, y, n)
 }
 
+/// TORC_NPU: y = the quantised mixer m against n f32 rows x on the NPU (crate::npu::apply, by the mapped tensor's
+/// address). False, with y untouched, when the NPU does not take this block (the tier off, a block under its minimum,
+/// a decode token) or does not hold the matrix: the caller then runs the CPU path as before.
+fn npu_mix(w: &Weights, m: &MixW, x: &[f32], y: &mut [f32], n: usize) -> bool {
+    let MixW::Q { name, .. } = m else { return false };
+    let Ok(t) = w.need(name) else { return false };
+    let mut jobs = [(crate::moe::Mat::of(&t), y)];
+    crate::npu::apply(&mut jobs, x, n)
+}
+
 /// q_mm on the matrix's bytes.
 #[allow(clippy::too_many_arguments)]
 fn q_mm_on(
@@ -1392,6 +1402,9 @@ pub fn hc_mix(
             prof.lap(4);
         } else {
             let (nbd, nbr) = (d / 32, rank / 32);
+            // TORC_NPU: a prompt block's down product on the NPU (the mixers go up at load with the dense set, see
+            // tiers/npu.rs), from the normed streams in f32; the CPU still quantises them for the inject below
+            let npu_down = npu_mix(w, &mx.down, &bufs.xn[t0 * d..n * d], &mut bufs.lo[t0 * rank..n * rank], nt);
             let fused = xq_fused.is_some();
             let mut xq = xq_fused.take().unwrap_or_else(|| crate::scratch::buf::<BlockX>("hc.mixq", nt * nbd));
             if !fused {
@@ -1406,15 +1419,21 @@ pub fn hc_mix(
                     quantize(&bufs.xn[r0..r0 + dm], o);
                 });
             }
-            q_mm(w, &mx.down, &xq, &mut bufs.lo[t0 * rank..n * rank], nt);
+            if !npu_down {
+                q_mm(w, &mx.down, &xq, &mut bufs.lo[t0 * rank..n * rank], nt);
+            }
             prof.lap(1);
-            let mut lq = crate::scratch::buf::<BlockX>("hc.mixlo", nt * nbr);
             for v in bufs.lo[t0 * rank..n * rank].iter_mut() {
                 *v = silu(*v * inv);
             }
-            quantize(&bufs.lo[t0 * rank..n * rank], &mut lq);
-            prof.lap(2);
-            q_mm(w, &mx.up, &lq, &mut bufs.g[t0 * d..n * d], nt);
+            // the up product on the NPU too when the down went there (lo in f32, not requantised)
+            let npu_up = npu_down && npu_mix(w, &mx.up, &bufs.lo[t0 * rank..n * rank], &mut bufs.g[t0 * d..n * d], nt);
+            if !npu_up {
+                let mut lq = crate::scratch::buf::<BlockX>("hc.mixlo", nt * nbr);
+                quantize(&bufs.lo[t0 * rank..n * rank], &mut lq);
+                prof.lap(2);
+                q_mm(w, &mx.up, &lq, &mut bufs.g[t0 * d..n * d], nt);
+            }
             prof.lap(3);
             match &mx.inj {
                 Some(inj) if inj.is_q() => q_mm(w, inj, &xq, &mut bufs.inj[t0 * hc..n * hc], nt),

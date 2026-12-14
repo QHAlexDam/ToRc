@@ -2081,6 +2081,15 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
         nb,
         "moe.pkkx",
     );
+    // the grid IQ types, IQ3_S, IQ4_XS, Q6_K and a laid-out Q3_K by SMMLA (use_q6e) for gate and up too, as for down:
+    // the same bits as the dot kernels (parity tests). Before 14 Dec 2026 only down had its vectors packed, so a GSQ
+    // Qwen4's IQ3_XXS gate and up ran on the SDOT kernels at about half down's rate
+    let (g6off, pk6x) = pack_jobs_6(
+        jobs.iter().map(|j| (true, [j.mats[0].ty, j.mats[1].ty], j.toks.len())),
+        |ji| rowsq.sub(p0[ji] * nb..(p0[ji] + jobs[ji].toks.len()) * nb),
+        nb,
+        "moe.pk6x",
+    );
     let mut gu = crate::scratch::buf::<f32>("moe.gu", np * 2 * ffmax);
     {
         let gp = SyncPtr::new(&mut gu);
@@ -2095,6 +2104,7 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
             unsafe {
                 let pk: &[Pk] = if use_mmla(m.ty, nv) { &pkx[pkoff[ji]..pkoff[ji + 1]] } else { &[] };
                 let pkk: &[Pkk] = if use_kmm(m.ty, nv) { &pkkx[kkoff[ji]..kkoff[ji + 1]] } else { &[] };
+                let pk6: &[Pk6] = if use_q6e(m.ty, nv) { &pk6x[g6off[ji]..g6off[ji + 1]] } else { &[] };
                 dot_multi_rows(
                     m.ty,
                     &m.data[r0 * rb..(r0 + rn) * rb],
@@ -2102,7 +2112,7 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
                     rn,
                     rowsq.sub(p0[ji] * nb..(p0[ji] + nv) * nb),
                     pk,
-                    &[],
+                    pk6,
                     pkk,
                     nv,
                     gp.at(p0[ji] * 2 * ffmax + which * ffmax + r0),
@@ -2529,6 +2539,13 @@ fn moe_tokens_jobs(
         nb,
         "moe.pkkx",
     );
+    // gate and up by SMMLA where use_q6e says so, as down (see the same step in the other path)
+    let (g6off, pk6x) = pack_jobs_6(
+        jobs.iter().enumerate().map(|(ji, j)| (cpu_job(ji), [j.mats[0].ty, j.mats[1].ty], j.toks.len())),
+        |ji| rowsq.sub(jobs[ji].p0 * nb..(jobs[ji].p0 + jobs[ji].toks.len()) * nb),
+        nb,
+        "moe.pk6x",
+    );
     prof.lap(4);
     let mut gu = crate::scratch::buf::<f32>("moe.gu", np * 2 * ffmax);
     {
@@ -2544,6 +2561,7 @@ fn moe_tokens_jobs(
             unsafe {
                 let pk: &[Pk] = if use_mmla(m.ty, nv) { &pkx[pkoff[ji]..pkoff[ji + 1]] } else { &[] };
                 let pkk: &[Pkk] = if use_kmm(m.ty, nv) { &pkkx[kkoff[ji]..kkoff[ji + 1]] } else { &[] };
+                let pk6: &[Pk6] = if use_q6e(m.ty, nv) { &pk6x[g6off[ji]..g6off[ji + 1]] } else { &[] };
                 dot_multi_rows(
                     m.ty,
                     &m.data[r0 * rb..(r0 + rn) * rb],
@@ -2551,7 +2569,7 @@ fn moe_tokens_jobs(
                     rn,
                     rowsq.sub(j.p0 * nb..(j.p0 + nv) * nb),
                     pk,
-                    &[],
+                    pk6,
                     pkk,
                     nv,
                     gp.at(j.p0 * 2 * ffmax + which * ffmax + r0),

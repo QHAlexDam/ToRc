@@ -83,6 +83,19 @@ pub fn kv_switch() -> Result<Option<KvFmt>> {
     }
 }
 
+/// TORC_QSA_IX=i8's copy of the indexer's pooled keys (KvCache::ix_pk): pool p as int8 at k[p dim..] with its one
+/// scale s[p] (i8_row of the pool's keys, the numbers the i8 indexer made afresh on every call before). A complete
+/// pool's keys only change when its last position is written again, so the copy is kept: whoever writes ix_pk lowers
+/// `hi`, the pool below which the copy is current (qsa_prepare_in for the pools a block completes, set_bytes for a
+/// whole state), and KvCache::ix8_sync converts hi.. before the scores read it. Empty unless the switch is on.
+#[derive(Clone, Default)]
+pub struct Ix8 {
+    pub k: Vec<i8>,
+    pub s: Vec<f32>,
+    /// every pool below this is current in the copy (0 when there is none)
+    pub hi: usize,
+}
+
 /// The numbers a scale covers in TORC_ATTN_Q8's copy (Q8Copy), as in a Q8_0 block.
 pub const Q8_BLOCK: usize = 32;
 
@@ -155,6 +168,8 @@ pub struct KvCache {
     pub v_eq_k: bool,
     /// TORC_ATTN_Q8: the int8 copy of a sixteen-bit cache's rows (empty unless the switch is on and in use)
     pub q8: Q8Copy,
+    /// TORC_QSA_IX=i8: the int8 copy of the indexer's pooled keys (empty unless the switch is on)
+    pub ix8: Ix8,
 }
 
 impl KvCache {
@@ -340,6 +355,7 @@ impl KvCache {
         }
         self.gpu_lo = 0;
         self.q8.hi = 0;
+        self.ix8.hi = 0;
         let mut need = |n: usize| -> Result<Vec<u8>> {
             let r = take(n);
             if r.len() != n {
@@ -471,7 +487,28 @@ impl KvCache {
             gpu_lo: 0,
             v_eq_k: false,
             q8: Q8Copy::default(),
+            ix8: Ix8::default(),
         }
+    }
+
+    /// Brings TORC_QSA_IX=i8's copy of the pooled keys (Ix8) up to date for pools 0..npk of `dim` numbers: makes it
+    /// if there is none (or the indexer's layout changed), and converts the pools from ix8.hi to npk, each as i8_row
+    /// gives it. False, with nothing done, when the pooled keys are not rows of dim holding npk pools (the caller
+    /// then scores in f32).
+    pub fn ix8_sync(&mut self, dim: usize, npk: usize) -> bool {
+        if dim == 0 || !self.ix_pk.len().is_multiple_of(dim) || npk * dim > self.ix_pk.len() {
+            return false;
+        }
+        let rows = self.ix_pk.len() / dim;
+        if self.ix8.k.len() != rows * dim || self.ix8.s.len() != rows {
+            self.ix8 = Ix8 { k: vec![0; rows * dim], s: vec![0.0; rows], hi: 0 };
+        }
+        for p in self.ix8.hi.min(npk)..npk {
+            let d = i8_row(&self.ix_pk[p * dim..(p + 1) * dim], &mut self.ix8.k[p * dim..(p + 1) * dim]);
+            self.ix8.s[p] = d;
+        }
+        self.ix8.hi = self.ix8.hi.max(npk);
+        true
     }
 
     /// Brings TORC_ATTN_Q8's copy (Q8Copy) up to date for the positions below `upto`: makes it if there is none, and
@@ -1194,11 +1231,6 @@ fn i8_row(x: &[f32], q: &mut [i8]) -> f32 {
     d
 }
 
-/// The int8 dot product in i32 (a plain loop, left for the compiler to vectorise).
-fn i8_dot(a: &[i8], b: &[i8]) -> i32 {
-    a.iter().zip(b).map(|(&x, &y)| x as i32 * y as i32).sum()
-}
-
 /// The higher score first, then the earlier pool.
 fn ix_before(s: &[f32], x: u32, y: u32) -> bool {
     s[x as usize] > s[y as usize] || (s[x as usize] == s[y as usize] && x < y)
@@ -1261,6 +1293,7 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
         kv.ix_pk = vec![0.0; npool * dim];
         kv.ix_kp = kp;
         kv.ix_npool = npool;
+        kv.ix8.hi = 0;
     }
     let eps = h.eps;
     // the raw keys, from the layer's input at bf16, stored at f16 in the cache
@@ -1301,6 +1334,8 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
         for i in 0..dim {
             kv.ix_pk[q * dim + i] = kernels::f16_to_f32(kops::fp32_to_fp16(nrm[i]));
         }
+        // the pool's int8 copy (TORC_QSA_IX=i8) is stale from here
+        kv.ix8.hi = kv.ix8.hi.min(q);
     }
     let nv_max = (p0 + n) / kp;
     if nv_max <= ix.top {
@@ -1309,19 +1344,38 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
     // past the budget: the queries, every complete pool's score, and each token's pick
     let mut qv = vec![0.0f32; n * nh * dim];
     crate::hc::bf16_mm(ix.q.get(w), nh * dim, dm, xn, &mut qv, n);
-    for j in 0..n {
-        crate::ops::rope_row(&mut cs, &mut sn, (p0 + j) as u32, h.n_rot, h.rope_base);
-        for hh in 0..nh {
-            let v = &mut qv[(j * nh + hh) * dim..(j * nh + hh + 1) * dim];
-            nrm.copy_from_slice(v);
-            crate::hc::norm_gg(v, &nrm, &ix.qn, eps);
-            rope_neox(v, n_rot, &cs, &sn);
+    // each token's query heads normed and rotated, 8 tokens a task on the pool for a block: a row's steps are its own
+    // (the task has its own rotation and scratch rows), so the bits are those of the loop over the tokens in turn
+    {
+        let qn = &ix.qn;
+        let qp = SyncPtr::new(&mut qv[..]);
+        let rows = |c: usize| {
+            let (mut cs, mut sn, mut nrm) = (vec![0.0f32; half], vec![0.0f32; half], vec![0.0f32; dim]);
+            for j in c * 8..(c * 8 + 8).min(n) {
+                crate::ops::rope_row(&mut cs, &mut sn, (p0 + j) as u32, h.n_rot, h.rope_base);
+                for hh in 0..nh {
+                    // SAFETY: token j's rows of qv are inside it and belong to this task alone
+                    let v = unsafe { qp.slice((j * nh + hh) * dim, dim) };
+                    nrm.copy_from_slice(v);
+                    crate::hc::norm_gg(v, &nrm, qn, eps);
+                    rope_neox(v, n_rot, &cs, &sn);
+                }
+            }
+        };
+        if n >= 16 {
+            crate::pool::par_for(n.div_ceil(8), &rows);
+        } else {
+            for c in 0..n.div_ceil(8) {
+                rows(c);
+            }
         }
     }
     kv.sel.resize(n * npool, 0);
     kv.nv.resize(n, 0);
     kv.ix_sc.resize(n * npool, 0.0);
     let wsc = 1.0f32 / (dim as f32).sqrt();
+    // TORC_QSA_IX=i8: the pooled keys' int8 copy brought up to date for the pools this block scores (Ix8)
+    let i8_here = ix_i8() && kv.ix8_sync(dim, nv_max);
     let (top, pk) = (ix.top, &kv.ix_pk);
     // the scores, one item per (token, chunk of QSA_CHUNK pools), so a decode token's pools spread over every thread
     // (with one item per token, a single thread scored all of them, and the cost grew with the context on one core).
@@ -1331,14 +1385,13 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
     let scp = SyncPtr::new(&mut kv.ix_sc);
     // TORC_QSA_IX=i8 (a switch, off by default, his 14 Dec ruling): the scores from int8 copies of the queries (per
     // token and head) and the pooled keys (per pool), each with its own scale, summed in i32. Not the same bits as the
-    // f32 path, so a pick can flip at a near tie: checked by KL against the default, never on by default
-    if ix_i8() {
-        let npk = nv_max;
-        let mut kq = vec![0i8; npk * dim];
-        let mut ks = vec![0.0f32; npk];
-        for p in 0..npk {
-            ks[p] = i8_row(&pk[p * dim..(p + 1) * dim], &mut kq[p * dim..(p + 1) * dim]);
-        }
+    // f32 path, so a pick can flip at a near tie: checked by KL against the default, never on by default. The keys'
+    // int8 rows are the cache's copy (the same numbers, no longer made again on every call), and a pool's integer
+    // sums with a token's heads are taken together (fattn::ix8_dots: SDOT where the processor has it, the pool's row
+    // loaded once for the heads); the sums are exact integers either way, and the float steps after them are the
+    // same in the same order, so the scores are the bits this path always gave
+    if i8_here {
+        let (kq, ks) = (&kv.ix8.k, &kv.ix8.s);
         let mut qq = vec![0i8; n * nh * dim];
         let mut qs = vec![0.0f32; n * nh];
         for r in 0..n * nh {
@@ -1353,12 +1406,14 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
             let (a, b) = (ch * QSA_CHUNK, (ch * QSA_CHUNK + QSA_CHUNK).min(nv));
             // SAFETY: item (j, ch) owns pools a..b of token j's score row
             let s = unsafe { scp.slice(j * npool + a, b - a) };
+            let q = &qq[j * nh * dim..(j + 1) * nh * dim];
+            let mut dots = vec![0i32; nh];
             for (p, sc) in (a..b).zip(s.iter_mut()) {
-                let k = &kq[p * dim..(p + 1) * dim];
+                crate::fattn::ix8_dots(&kq[p * dim..(p + 1) * dim], q, dim, &mut dots);
                 let mut sum = 0.0f32;
                 for hh in 0..nh {
                     let r = j * nh + hh;
-                    let d = i8_dot(&qq[r * dim..(r + 1) * dim], k) as f32 * qs[r] * ks[p];
+                    let d = dots[hh] as f32 * qs[r] * ks[p];
                     sum += wsc * if d > 0.0 { d } else { 0.0 };
                 }
                 *sc = sum;
@@ -1450,6 +1505,7 @@ mod kv_bytes_tests {
             gpu_lo: 0,
             v_eq_k: false,
             q8: Default::default(),
+            ix8: Default::default(),
         }
     }
 
@@ -1532,6 +1588,51 @@ mod kv_bytes_tests {
         let pools = npos / 4 * dim;
         assert_eq!(a.ix_pk[..pools], z.ix_pk[..pools]);
         assert!(z.ix_pk[pools..].iter().all(|&v| v == 0.0));
+    }
+
+    /// TORC_QSA_IX=i8's copy of the pooled keys (Ix8): each pool is i8_row of its keys, made as far as asked; a pool
+    /// written again and marked (as qsa_prepare_in does) and a whole state set are current again after ix8_sync, the
+    /// same copy made from nothing; and keys of another width are refused.
+    #[test]
+    fn ix8_copy_follows_the_pooled_keys() {
+        let (nh, cap, hd, dim) = (2usize, 16usize, 8usize, 3usize);
+        let npk = cap / 4;
+        let fresh = |c: &KvCache| {
+            let mut f = c.clone();
+            f.ix8 = Default::default();
+            assert!(f.ix8_sync(dim, npk));
+            f.ix8
+        };
+        let mut a = cache(true, nh, cap, hd, dim);
+        assert!(a.ix8.k.is_empty());
+        assert!(a.ix8_sync(dim, 2) && a.ix8.hi == 2);
+        assert!(a.ix8_sync(dim, npk) && a.ix8.hi == npk);
+        for p in 0..npk {
+            let mut q = vec![0i8; dim];
+            let s = super::i8_row(&a.ix_pk[p * dim..(p + 1) * dim], &mut q);
+            assert!(a.ix8.s[p] == s && a.ix8.k[p * dim..(p + 1) * dim] == q[..], "pool {p}");
+        }
+        // pool 1 written again, and the mark lowered to it
+        for v in &mut a.ix_pk[dim..2 * dim] {
+            *v = -*v * 0.5 - 1.0;
+        }
+        a.ix8.hi = a.ix8.hi.min(1);
+        assert!(a.ix8_sync(dim, npk));
+        let f = fresh(&a);
+        assert!(a.ix8.k == f.k && a.ix8.s == f.s && a.ix8.hi == npk);
+        // a whole state set into a cache whose copy was made from other keys
+        let mut z = cache(true, nh, cap, hd, dim);
+        z.ix_pk.iter_mut().for_each(|v| *v *= -3.0);
+        assert!(z.ix8_sync(dim, npk));
+        let mut b = Vec::new();
+        a.put_bytes(hd, cap, &mut b);
+        let (mut take, _) = reader(&b);
+        z.set_bytes(hd, cap, &mut take).unwrap();
+        assert_eq!(z.ix8.hi, 0);
+        assert!(z.ix8_sync(dim, npk));
+        assert!(z.ix8.k[..npk * dim] == a.ix8.k[..npk * dim] && z.ix8.s[..npk] == a.ix8.s[..npk]);
+        // keys that are not rows of this width, or fewer pools than asked for
+        assert!(!a.ix8_sync(4, 1) && !a.ix8_sync(dim, cap));
     }
 
     /// TORC_ATTN_Q8's copy (Q8Copy): each number within half a step of its sixteen-bit one, and current again after

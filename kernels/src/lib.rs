@@ -1648,3 +1648,39 @@ mod sigma_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod delta_bench {
+    /// cargo test --release -p torc-kernels --lib delta_bench -- --ignored --nocapture: one thread, one head (128 x 128
+    /// f32 state), 512 tokens through delta_rule_f32 and delta_rule_f32_sigma; prints ns a token and vector FMAs a ns.
+    #[test]
+    #[ignore]
+    fn delta_bench() {
+        let (dim, rows, n) = (128usize, 128usize, 512usize);
+        let q: Vec<f32> = (0..dim).map(|i| ((i * 7 % 13) as f32 - 6.0) / 64.0).collect();
+        let k: Vec<f32> = (0..dim).map(|i| ((i * 5 % 11) as f32 - 5.0) / 64.0).collect();
+        let v: Vec<f32> = (0..rows).map(|i| ((i * 3 % 7) as f32 - 3.0) / 8.0).collect();
+        let mut st = vec![0.01f32; rows * dim];
+        let mut o = vec![0f32; rows];
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            super::delta_rule_f32(None, &mut st, &q, &k, &v, 0.97, 0.5, 0.088, &mut o, dim);
+        }
+        let ns = t.elapsed().as_nanos() as f64 / n as f64;
+        eprintln!("plain: {ns:.0} ns a token-head, {:.2} vector ops a ns", (rows * dim / 4 * 4) as f64 / ns);
+        let (mut cp, mut cn) = (vec![0f32; rows], vec![0f32; rows]);
+        let mut sigma = 1.0f32;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            let s1 = sigma * 0.97;
+            let (fold, sn) = if s1 < 1e-6 { (s1, 1.0) } else { (1.0, s1) };
+            super::delta_rule_f32_sigma(
+                None, &mut st, &k, &cp, fold, &q, &k, &v, 0.5, sn, 0.1, 0.088, &mut o, &mut cn, dim,
+            );
+            std::mem::swap(&mut cp, &mut cn);
+            sigma = sn;
+        }
+        let ns = t.elapsed().as_nanos() as f64 / n as f64;
+        eprintln!("sigma: {ns:.0} ns a token-head, {:.2} vector ops a ns", (rows * dim / 4 * 3) as f64 / ns);
+    }
+}

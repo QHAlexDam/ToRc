@@ -564,6 +564,10 @@ mod imp {
         TIER.get().map(|t| t.lock().unwrap().npu.stats())
     }
 
+    pub fn copy_stats() -> Option<(f64, f64, f64)> {
+        TIER.get().map(|t| t.lock().unwrap().npu.copy_stats())
+    }
+
     pub fn up() -> bool {
         TIER.get().is_some()
     }
@@ -662,6 +666,9 @@ mod imp {
         false
     }
     pub fn stats() -> Option<(f64, u64)> {
+        None
+    }
+    pub fn copy_stats() -> Option<(f64, f64, f64)> {
         None
     }
     pub fn up() -> bool {
@@ -766,6 +773,11 @@ pub fn up() -> bool {
 /// (seconds waited for the NPU, graphs run), when the tier is up.
 pub fn stats() -> Option<(f64, u64)> {
     imp::stats()
+}
+
+/// (seconds building graphs, copying inputs in, copying outputs out), when the tier is up.
+pub fn copy_stats() -> Option<(f64, f64, f64)> {
+    imp::copy_stats()
 }
 
 /// Expert use, counted by moe_tokens for the hot set. TORC_NPU_PROFILE_OUT=file writes the counts at exit

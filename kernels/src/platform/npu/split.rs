@@ -116,6 +116,10 @@ pub struct Npu {
     helper: Option<std::thread::JoinHandle<()>>,
     wait_s: f64,
     graphs: u64,
+    /// seconds spent copying inputs in (begin) and outputs out (finish), and building graphs (TORC_NPU_VERBOSE prints)
+    copy_in_s: f64,
+    copy_out_s: f64,
+    build_s: f64,
 }
 
 // SAFETY: one engine owns it and drives it from one thread (load, begin, finish: model/src/tiers/npu.rs), and &mut self
@@ -179,6 +183,9 @@ impl Npu {
             helper: Some(helper),
             wait_s: 0.0,
             graphs: 0,
+            copy_in_s: 0.0,
+            copy_out_s: 0.0,
+            build_s: 0.0,
         }))
     }
 
@@ -432,6 +439,7 @@ impl Npu {
             }
         }
         let f = &self.g.f;
+        let tb = Instant::now();
         let c = self.g.meta_ctx(GRAPH, true);
         if c.is_null() {
             return false;
@@ -487,9 +495,12 @@ impl Npu {
                 (f.ggml_free)(c);
                 return false;
             }
+            let tc = Instant::now();
+            self.build_s += (tc - tb).as_secs_f64();
             for (x, &xt) in g.iter().zip(&xs) {
                 (f.ggml_backend_tensor_set)(xt, x.x.cast(), 0, (f.ggml_nbytes)(xt));
             }
+            self.copy_in_s += tc.elapsed().as_secs_f64();
             if (f.ggml_backend_graph_compute_async)(self.g.be, gf) != 0 {
                 (f.ggml_backend_synchronize)(self.g.be);
                 (f.ggml_free)(c);
@@ -512,6 +523,7 @@ impl Npu {
         let t0 = Instant::now();
         let synced = self.done.recv().is_ok();
         self.wait_s += t0.elapsed().as_secs_f64();
+        let tc = Instant::now();
         let f = &self.g.f;
         for o in &self.out {
             // SAFETY: the outputs are the graph's, and computed (the helper synchronised); y holds n rows at stride (by
@@ -531,6 +543,7 @@ impl Npu {
                 }
             }
         }
+        self.copy_out_s += tc.elapsed().as_secs_f64();
         // SAFETY: the graph's context, no longer in flight
         unsafe { (f.ggml_free)(self.gctx) };
         self.gctx = std::ptr::null_mut();
@@ -551,6 +564,11 @@ impl Npu {
     pub fn stats(&self) -> (f64, u64) {
         (self.wait_s, self.graphs)
     }
+
+    /// (seconds building graphs, copying inputs in, copying outputs out).
+    pub fn copy_stats(&self) -> (f64, f64, f64) {
+        (self.build_s, self.copy_in_s, self.copy_out_s)
+    }
 }
 
 impl Drop for Npu {
@@ -559,7 +577,10 @@ impl Drop for Npu {
             self.finish();
         }
         if self.verbose {
-            eprintln!("npu: {} graphs, {:.3} s waited for", self.graphs, self.wait_s);
+            eprintln!(
+                "npu: {} graphs, {:.3} s waited for; building {:.3} s, inputs in {:.3} s, outputs out {:.3} s",
+                self.graphs, self.wait_s, self.build_s, self.copy_in_s, self.copy_out_s
+            );
         }
         // the helper ends when its channel closes
         drop(self.go.take());

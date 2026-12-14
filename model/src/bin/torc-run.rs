@@ -874,6 +874,14 @@ fn main() {
         if let Some((w, g)) = model::npu::stats() {
             eprintln!("npu: {g} graphs, {:.1} ms waited", w * 1e3);
         }
+        if let Some((b, i, o)) = model::npu::copy_stats() {
+            eprintln!(
+                "npu: graphs built in {:.1} ms, inputs copied in {:.1} ms, outputs out {:.1} ms",
+                b * 1e3,
+                i * 1e3,
+                o * 1e3
+            );
+        }
         let hp = model::moe::MOE_HOT.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
         if hp[0] > 0 {
             eprintln!(

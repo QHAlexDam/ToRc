@@ -552,7 +552,7 @@ fn q_mm_on(
     static MM_MIN: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::switches::num("TORC_MIX_MM_MIN").unwrap_or(32).max(2));
     #[cfg(target_arch = "aarch64")]
-    let xi = (*MM && n >= *MM_MIN && rows >= 64).then(|| {
+    let xi = (*MM && n >= *MM_MIN && rows >= 64 && !kernels::mix::one_plane()).then(|| {
         let pb = nb * kernels::mix::neon::PAIR_BLOCK;
         let mut xi = crate::scratch::buf::<i8>("hc.mixpair", n / 2 * pb);
         let xp = SyncPtr::new(&mut xi[..]);

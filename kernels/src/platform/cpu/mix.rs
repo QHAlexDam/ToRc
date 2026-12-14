@@ -19,6 +19,15 @@ use crate::f16_to_f32;
 pub const Q8_0: u32 = 8;
 pub const IQ4_NL: u32 = 20;
 
+/// TORC_MIX_PLANES=1 (ARM): the products read only the first input plane, i.e. the input at 8 bits a block as ggml's
+/// own Q8_0 activations are (llama.cpp's and ik_llama.cpp's arithmetic for these matrices), a third of the integer
+/// work. The default keeps the three planes (24 bits). It changes the bits of prompts and replies alike.
+pub fn one_plane() -> bool {
+    static ONE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| cfg!(target_arch = "aarch64") && crate::switches::is("TORC_MIX_PLANES", "1"));
+    *ONE
+}
+
 pub fn block_bytes(ty: u32) -> Option<usize> {
     match ty {
         Q8_0 => Some(34),
@@ -369,8 +378,8 @@ pub mod neon {
     }
 
     #[inline(always)]
-    unsafe fn row<const TY: u32>(w: *const u8, x: &[BlockX]) -> f32 {
-        unsafe { hsum(blocks::<TY>(vdupq_n_f32(0.0), w, x)) }
+    unsafe fn row<const TY: u32, const ONE: bool>(w: *const u8, x: &[BlockX]) -> f32 {
+        unsafe { hsum(blocks::<TY, ONE>(vdupq_n_f32(0.0), w, x)) }
     }
 
     #[inline(always)]
@@ -382,9 +391,9 @@ pub mod neon {
     }
 
     /// Adds a row's blocks x (with the row's bytes from w) into the row's accumulator acc, so a row done in pieces
-    /// gives the bits of the whole row.
+    /// gives the bits of the whole row. ONE: the first plane only (super::one_plane).
     #[inline(always)]
-    unsafe fn blocks<const TY: u32>(mut acc: float32x4_t, w: *const u8, x: &[BlockX]) -> float32x4_t {
+    unsafe fn blocks<const TY: u32, const ONE: bool>(mut acc: float32x4_t, w: *const u8, x: &[BlockX]) -> float32x4_t {
         unsafe {
             let bs = if TY == Q8_0 { 34 } else { 18 };
             let kv = vld1q_s8(KVALUES_IQ4NL.as_ptr());
@@ -399,6 +408,10 @@ pub mod neon {
                     (vqtbl1q_s8(kv, vandq_u8(q, m4)), vqtbl1q_s8(kv, vshrq_n_u8(q, 4)))
                 };
                 let i1 = sdot(sdot(z, w0, vld1q_s8(xb.q1.as_ptr())), w1, vld1q_s8(xb.q1.as_ptr().add(16)));
+                if ONE {
+                    acc = vfmaq_n_f32(acc, vcvtq_f32_s32(i1), h2f(p) * xb.c * 65536.0);
+                    continue;
+                }
                 let i2 = sdot(sdot(z, w0, vld1q_s8(xb.q2.as_ptr())), w1, vld1q_s8(xb.q2.as_ptr().add(16)));
                 let i3 = sdot(sdot(z, w0, vld1q_s8(xb.q3.as_ptr())), w1, vld1q_s8(xb.q3.as_ptr().add(16)));
                 let c = vaddq_s32(vshlq_n_s32(i2, 8), i3);
@@ -420,8 +433,8 @@ pub mod neon {
         assert!(w.len() >= bs * x.len());
         unsafe {
             match ty {
-                Q8_0 => row::<Q8_0>(w.as_ptr(), x),
-                IQ4_NL => row::<IQ4_NL>(w.as_ptr(), x),
+                Q8_0 => row::<Q8_0, false>(w.as_ptr(), x),
+                IQ4_NL => row::<IQ4_NL, false>(w.as_ptr(), x),
                 _ => unreachable!(),
             }
         }
@@ -452,6 +465,7 @@ pub mod neon {
     ) {
         let bs = block_bytes(ty).expect("mixer type");
         assert!(rb >= bs * nb && w.len() >= rb * r1 && x.len() >= nb * nv);
+        let one = super::one_plane();
         const MAXP: usize = 256;
         if kb > 0 && kb < nb && (r1 - r0) * nv <= MAXP {
             unsafe {
@@ -464,7 +478,12 @@ pub mod neon {
                         let a = &mut acc[(r - r0) * nv..(r - r0 + 1) * nv];
                         for (j, a) in a.iter_mut().enumerate() {
                             let xs = &x[j * nb + b0..j * nb + b1];
-                            *a = if ty == Q8_0 { blocks::<Q8_0>(*a, p, xs) } else { blocks::<IQ4_NL>(*a, p, xs) };
+                            *a = match (ty == Q8_0, one) {
+                                (true, false) => blocks::<Q8_0, false>(*a, p, xs),
+                                (true, true) => blocks::<Q8_0, true>(*a, p, xs),
+                                (false, false) => blocks::<IQ4_NL, false>(*a, p, xs),
+                                (false, true) => blocks::<IQ4_NL, true>(*a, p, xs),
+                            };
                         }
                     }
                     b0 = b1;
@@ -482,7 +501,12 @@ pub mod neon {
                 let p = w.as_ptr().add(r * rb);
                 for j in 0..nv {
                     let xs = &x[j * nb..(j + 1) * nb];
-                    *y.add(j * ys + r) = if ty == Q8_0 { row::<Q8_0>(p, xs) } else { row::<IQ4_NL>(p, xs) };
+                    *y.add(j * ys + r) = match (ty == Q8_0, one) {
+                        (true, false) => row::<Q8_0, false>(p, xs),
+                        (true, true) => row::<Q8_0, true>(p, xs),
+                        (false, false) => row::<IQ4_NL, false>(p, xs),
+                        (false, true) => row::<IQ4_NL, true>(p, xs),
+                    };
                 }
             }
         }

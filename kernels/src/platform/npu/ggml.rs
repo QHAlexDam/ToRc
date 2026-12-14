@@ -296,6 +296,8 @@ pub struct Ggml {
     pub f: Fns,
     pub be: Backend,
     pub buft: BufType,
+    /// ggml_get_data (a tensor's host address), when the library exports it: split.rs's parallel copies use it
+    pub get_data: Option<unsafe extern "C-unwind" fn(T) -> *mut c_void>,
 }
 
 // SAFETY: one model owns it and calls it from one thread at a time
@@ -355,7 +357,12 @@ impl Ggml {
                 return Err(format!("{name} session failed to open"));
             }
             let buft = (f.ggml_backend_dev_buffer_type)(dev);
-            Ok(Ggml { f, be, buft })
+            let n = CString::new("ggml_get_data").unwrap();
+            let p = get(&n);
+            // SAFETY: ggml.h declares void * ggml_get_data(const struct ggml_tensor *)
+            let get_data = (!p.is_null())
+                .then(|| std::mem::transmute::<*const c_void, unsafe extern "C-unwind" fn(T) -> *mut c_void>(p));
+            Ok(Ggml { f, be, buft, get_data })
         }
     }
 

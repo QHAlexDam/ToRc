@@ -515,23 +515,29 @@ impl Npu {
             }
             let tc = Instant::now();
             self.build_s += (tc - tb).as_secs_f64();
-            // (tensor, source, bytes) as addresses, so the pieces can go to other threads
+            // (tensor, source, bytes); with the pool (set_par) and ggml_get_data, the graph's own tensors (gallocr's,
+            // never tiled weights) are written straight at their host addresses in pieces over the pool: what
+            // ggml_backend_tensor_set does for them is one memcpy, but it is not safe to call from several threads
+            // (heap corruption on GenieX 0.13, 14 Dec 2026)
             let jobs: Vec<(usize, usize, usize)> =
                 g.iter().zip(&xs).map(|(x, &xt)| (xt as usize, x.x as usize, (f.ggml_nbytes)(xt))).collect();
-            let set = f.ggml_backend_tensor_set;
             let total: usize = jobs.iter().map(|j| j.2).sum();
-            match self.par.filter(|_| total >= PAR_MIN) {
-                Some(par) => {
-                    let pieces = pieces_of(&jobs);
-                    // SAFETY: each piece is a distinct byte range of a tensor of this graph, from the caller's input
+            match (self.par.filter(|_| total >= PAR_MIN), self.g.get_data) {
+                (Some(par), Some(gd)) => {
+                    let pieces: Vec<(usize, usize, usize)> = pieces_of(&jobs)
+                        .into_iter()
+                        .map(|(t, src, off, len)| (gd(t as T) as usize + off, src + off, len))
+                        .collect();
+                    // SAFETY: each piece is a distinct byte range of a tensor of this graph (allocated above), from
+                    // the caller's input
                     par(pieces.len(), &|i| {
-                        let (t, src, off, len) = pieces[i];
-                        set(t as T, (src + off) as *const std::ffi::c_void, off, len);
+                        let (dst, src, len) = pieces[i];
+                        std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len);
                     });
                 }
-                None => {
+                _ => {
                     for &(t, src, len) in &jobs {
-                        set(t as T, src as *const std::ffi::c_void, 0, len);
+                        (f.ggml_backend_tensor_set)(t as T, src as *const std::ffi::c_void, 0, len);
                     }
                 }
             }
@@ -561,28 +567,30 @@ impl Npu {
         let tc = Instant::now();
         let f = &self.g.f;
         let total: usize = self.out.iter().map(|o| o.rows * o.n * 4).sum();
-        if let Some(par) = self.par.filter(|_| total >= PAR_MIN) {
-            // pieces of whole token rows: an output at its own stride goes row block by row block straight into y
-            let get = f.ggml_backend_tensor_get;
+        if let (Some(par), Some(gd)) = (self.par.filter(|_| total >= PAR_MIN), self.g.get_data) {
+            // pieces of whole token rows, read straight from the outputs' host addresses (see begin) into y
             let mut pieces: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
             for o in &self.out {
+                // SAFETY: an output tensor of the graph, allocated
+                let src = unsafe { gd(o.t) } as usize;
                 let per = (PIECE / (o.rows * 4)).max(1);
                 let mut v = 0;
                 while v < o.n {
                     let k = per.min(o.n - v);
-                    pieces.push((o.t as usize, o.y as usize, o.rows, o.stride, v, k));
+                    pieces.push((src, o.y as usize, o.rows, o.stride, v, k));
                     v += k;
                 }
             }
-            // SAFETY: as below; each piece writes its own token rows of y
+            // SAFETY: the graph is computed (the helper synchronised); each piece writes its own token rows of y, which
+            // holds n rows at stride (begin's contract)
             par(pieces.len(), &|i| unsafe {
-                let (t, y, rows, stride, v0, k) = pieces[i];
-                let y = y as *mut f32;
+                let (src, y, rows, stride, v0, k) = pieces[i];
+                let (src, y) = (src as *const f32, y as *mut f32);
                 if stride == rows {
-                    get(t as T, y.add(v0 * rows).cast(), v0 * rows * 4, k * rows * 4);
+                    std::ptr::copy_nonoverlapping(src.add(v0 * rows), y.add(v0 * rows), k * rows);
                 } else {
                     for v in v0..v0 + k {
-                        get(t as T, y.add(v * stride).cast(), v * rows * 4, rows * 4);
+                        std::ptr::copy_nonoverlapping(src.add(v * rows), y.add(v * stride), rows);
                     }
                 }
             });

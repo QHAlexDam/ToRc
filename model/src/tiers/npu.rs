@@ -312,10 +312,10 @@ mod imp {
             Ok(None) => return Err(String::new()),
             Err(e) => return Err(e),
         };
-        // the copies in and out of a big graph over the pool (14 Dec 2026: at 13K they were 7 s of 103, on one
-        // thread). Not with TORC_NPU_ASYNC, whose helper thread starts graphs while the pool runs; TORC_NPU_PARCOPY=0
-        // keeps them on one thread
-        if !crate::switches::on("TORC_NPU_ASYNC") && !crate::switches::is("TORC_NPU_PARCOPY", "0") {
+        // TORC_NPU_PARCOPY=1: the copies in and out of a big graph over the pool. Off by default: at 13K on box2 it
+        // took the copies from 7.2 s to 6.0 s of a ~110 s prompt and the prompt no faster (the NPU's buffer is the
+        // limit, not one thread), 14 Dec 2026. Not with TORC_NPU_ASYNC, whose helper thread starts graphs
+        if crate::switches::on("TORC_NPU_PARCOPY") && !crate::switches::on("TORC_NPU_ASYNC") {
             npu.set_par(par_copy);
         }
         let own = own_layers(n_layer);

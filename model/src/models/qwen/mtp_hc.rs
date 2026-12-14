@@ -24,6 +24,20 @@ use crate::weights::Weights;
 use format::{BlockKind, Result, err};
 use kernels::{Q8, QK, ops as kops};
 
+/// Whether a model whose file carries its own block uses it without TORC_MTP_FILE (set_own_default): torc-server does,
+/// on one machine. Code drafts 2.4 tokens a pass with it and writes a third faster (Qwen4 GSQ, Snapdragon X), with the
+/// same text.
+static OWN_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// torc-server's, before it loads the model.
+pub fn set_own_default(on: bool) {
+    OWN_DEFAULT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn own_default() -> bool {
+    OWN_DEFAULT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct MtpHc {
     /// the block's file (its tensors are named for layer `l`, while its blocks and experts are the file's layer 0)
     own: Weights,
@@ -57,9 +71,20 @@ impl MtpHc {
     /// The block from TORC_MTP_FILE, if it is set, checked against the main model (the same architecture, the model's
     /// experts and d_model, and eh_proj of 2 d_model x d_model).
     pub fn load(w: &Weights, h: &Hparams, n_ctx: usize) -> Result<Option<MtpHc>> {
-        let Some(path) = crate::switches::get("TORC_MTP_FILE") else { return Ok(None) };
         // TORC_MTP_FILE=self: the block the model's own file carries (a GSQ-RCO Qwen4 file has blk.<n_layer>.* with its
-        // nextn head, made for that file's weights), mapped a second time so that it runs as a separate file's does
+        // nextn head, made for that file's weights), mapped a second time so that it runs as a separate file's does.
+        // A server on one machine takes it without being asked (own_default), unless TORC_MTP=0
+        let path = match crate::switches::get("TORC_MTP_FILE") {
+            Some(p) => p,
+            None => {
+                let has = w.tensor(&format!("blk.{}.nextn.eh_proj.weight", h.n_layer)).is_some();
+                let off = crate::switches::get("TORC_MTP").is_some_and(|v| v == "0");
+                if !(has && own_default() && !off && !crate::switches::given("TORC_PIPE")) {
+                    return Ok(None);
+                }
+                "self".to_string()
+            }
+        };
         let own_block = path == "self";
         let path = if own_block { w.path().to_string() } else { path };
         // mapped whole, and never given an expert cache of its own (TORC_CACHE_MB is the main model's)

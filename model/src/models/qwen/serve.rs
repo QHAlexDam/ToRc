@@ -1552,6 +1552,8 @@ fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
     let (e_tok_find_open, e_tok_find_close) = (tok.find(open_tag), tok.find(close_tag));
     // the NPU's hot experts come from this machine's own usage of the model (npu.rs), on one machine or two
     crate::npu::own_usage(true);
+    // a qwen4exp file that carries its own MTP block drafts with it (mtp_hc.rs)
+    crate::mtp_hc::set_own_default(true);
     let m = crate::Model::load(path, ctx as u32).unwrap_or_else(|e| {
         eprintln!("torc-server: {e}");
         std::process::exit(1)
@@ -1625,12 +1627,15 @@ fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
         one_call: false,
         slot: None,
     };
-    // MTP drafts are on by default for the qwen35moe and qwen3next blocks, and off for qwen4exp's (Flash Next)
+    // MTP drafts are on by default for the qwen35moe and qwen3next blocks and for a qwen4exp file's own block, and off
+    // for a qwen4exp block in a separate file (Flash Next)
     e.mtp_d = if e.m.mtp_std() {
         crate::switches::num("TORC_MTP").unwrap_or(8).min(16)
     } else if e.m.has_mtp_hc() {
-        // the qwen4exp sidecar head: off unless TORC_MTP names a width (its drafts ride the hc streams)
-        crate::switches::num("TORC_MTP").unwrap_or(0).min(16)
+        // qwen4exp's block: from a separate file (TORC_MTP_FILE) off unless TORC_MTP names a width; the file's own
+        // block, taken without being asked (mtp_hc.rs own_default), drafts up to 8 a pass
+        let own = !crate::switches::given("TORC_MTP_FILE");
+        crate::switches::num("TORC_MTP").unwrap_or(if own { 8 } else { 0 }).min(16)
     } else {
         0
     };

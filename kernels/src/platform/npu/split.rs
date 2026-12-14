@@ -129,6 +129,20 @@ pub struct Npu {
     build_s: f64,
     /// the caller's pool, for the copies in and out of a big graph (set_par); None copies on the calling thread
     par: Option<ParFor>,
+    /// a mixer graph opened and not yet closed (mix_open): its graph, to compute
+    mix_gf: ggml::Graph,
+    /// whether the backend takes the mixer graph's ops (asked once)
+    mix_ok: Option<bool>,
+}
+
+/// A mixer graph's tensors at their host addresses (mix_open): the input the caller fills (n x cols), and the outputs
+/// to read in place once mix_compute has returned true: g (n x cols) and, with an inject, inj (n x its rows; else
+/// null). Valid until mix_close.
+#[derive(Clone, Copy)]
+pub struct MixIo {
+    pub x: *mut f32,
+    pub g: *const f32,
+    pub inj: *const f32,
 }
 
 // SAFETY: one engine owns it and drives it from one thread (load, begin, finish: model/src/tiers/npu.rs), and &mut self
@@ -196,6 +210,8 @@ impl Npu {
             copy_out_s: 0.0,
             build_s: 0.0,
             par: None,
+            mix_gf: std::ptr::null_mut(),
+            mix_ok: None,
         }))
     }
 
@@ -561,6 +577,11 @@ impl Npu {
         if !self.busy {
             return false;
         }
+        if !self.mix_gf.is_null() {
+            // a mixer graph left open is not begin's: nothing is in flight to wait for
+            self.mix_close();
+            return false;
+        }
         let t0 = Instant::now();
         let synced = self.done.recv().is_ok();
         self.wait_s += t0.elapsed().as_secs_f64();
@@ -624,6 +645,118 @@ impl Npu {
         self.gctx = std::ptr::null_mut();
         self.busy = false;
         synced
+    }
+
+    /// A hyper-connection mixer as one graph, with its input and outputs used in place (no copy in or out):
+    /// g = up silu(inv down x), with silu from tanh (z (1 + tanh(z / 2)) / 2: the ops the backend is known to take), and
+    /// inj = inject x when inj >= 0. Nothing is computed yet: the caller writes the n x cols input at the returned x,
+    /// calls mix_compute, reads g and inj (and x again) in place, then calls mix_close. None, with nothing opened, when
+    /// a graph is in flight, the library gives no host addresses, the backend does not take the ops or the graph cannot
+    /// be made.
+    ///
+    /// # Safety
+    /// The returned pointers are only valid until mix_close, and x must be written before mix_compute.
+    pub unsafe fn mix_open(&mut self, down: i32, up: i32, inj: i32, cols: usize, n: usize, inv: f32) -> Option<MixIo> {
+        let gd = self.g.get_data?;
+        if self.busy || !self.ok(down) || !self.ok(up) || (inj >= 0 && !self.ok(inj)) {
+            return None;
+        }
+        let f = &self.g.f;
+        if self.mix_ok.is_none() {
+            let c = self.g.meta_ctx(8, false);
+            if c.is_null() {
+                return None;
+            }
+            // SAFETY: a metadata context made here
+            let ok = unsafe {
+                let a = (f.ggml_new_tensor_2d)(c, ggml::F32, 768, 64);
+                let b = (f.ggml_new_tensor_2d)(c, ggml::F32, 768, 64);
+                let ok = (f.ggml_backend_supports_op)(self.g.be, (f.ggml_tanh)(c, a))
+                    && (f.ggml_backend_supports_op)(self.g.be, (f.ggml_mul)(c, a, b))
+                    && (f.ggml_backend_supports_op)(self.g.be, (f.ggml_add)(c, a, b))
+                    && (f.ggml_backend_supports_op)(self.g.be, (f.ggml_scale)(c, a, 0.5));
+                (f.ggml_free)(c);
+                ok
+            };
+            self.mix_ok = Some(ok);
+        }
+        if self.mix_ok != Some(true) {
+            return None;
+        }
+        let tb = Instant::now();
+        let c = self.g.meta_ctx(GRAPH, true);
+        if c.is_null() {
+            return None;
+        }
+        // SAFETY: tensors of this context over the uploaded weights
+        let io = unsafe {
+            let gf = (f.ggml_new_graph_custom)(c, GRAPH, false);
+            let xt = (f.ggml_new_tensor_2d)(c, ggml::F32, cols as i64, n as i64);
+            (f.ggml_set_input)(xt);
+            // an output too, so that the allocator never gives its memory to a later node: the caller reads it back
+            (f.ggml_set_output)(xt);
+            let z = (f.ggml_scale)(c, (f.ggml_mul_mat)(c, self.w[down as usize].t, xt), inv);
+            let t = (f.ggml_tanh)(c, (f.ggml_scale)(c, z, 0.5));
+            let act = (f.ggml_scale)(c, (f.ggml_add)(c, z, (f.ggml_mul)(c, z, t)), 0.5);
+            let g = (f.ggml_mul_mat)(c, self.w[up as usize].t, act);
+            (f.ggml_set_output)(g);
+            (f.ggml_build_forward_expand)(gf, g);
+            let ij = if inj >= 0 {
+                let ij = (f.ggml_mul_mat)(c, self.w[inj as usize].t, xt);
+                (f.ggml_set_output)(ij);
+                (f.ggml_build_forward_expand)(gf, ij);
+                ij
+            } else {
+                std::ptr::null_mut()
+            };
+            if !(f.ggml_gallocr_alloc_graph)(self.galloc, gf) {
+                (f.ggml_free)(c);
+                return None;
+            }
+            let at = |t: T| if t.is_null() { std::ptr::null_mut() } else { gd(t) as *mut f32 };
+            let io = MixIo { x: at(xt), g: at(g), inj: at(ij) };
+            if io.x.is_null() || io.g.is_null() || (inj >= 0 && io.inj.is_null()) {
+                (f.ggml_free)(c);
+                return None;
+            }
+            self.mix_gf = gf;
+            io
+        };
+        self.build_s += tb.elapsed().as_secs_f64();
+        self.gctx = c;
+        self.busy = true;
+        Some(io)
+    }
+
+    /// Computes the mixer graph mix_open made and waits for it. False when it could not be run (its outputs are then
+    /// not to be read; the input is as the caller wrote it).
+    pub fn mix_compute(&mut self) -> bool {
+        if !self.busy || self.mix_gf.is_null() {
+            return false;
+        }
+        let f = &self.g.f;
+        // SAFETY: the graph of mix_open, allocated, its input written by the caller
+        if unsafe { (f.ggml_backend_graph_compute_async)(self.g.be, self.mix_gf) } != 0 {
+            // SAFETY: the same backend
+            unsafe { (f.ggml_backend_synchronize)(self.g.be) };
+            return false;
+        }
+        self.graphs += 1;
+        let t0 = Instant::now();
+        let ok = self.go.as_ref().is_some_and(|go| go.send(()).is_ok()) && self.done.recv().is_ok();
+        self.wait_s += t0.elapsed().as_secs_f64();
+        ok
+    }
+
+    /// Ends the mixer graph: its tensors' addresses are no longer valid.
+    pub fn mix_close(&mut self) {
+        if self.busy && !self.mix_gf.is_null() {
+            // SAFETY: the graph's context, not in flight (mix_compute waited)
+            unsafe { (self.g.f.ggml_free)(self.gctx) };
+            self.gctx = std::ptr::null_mut();
+            self.mix_gf = std::ptr::null_mut();
+            self.busy = false;
+        }
     }
 
     /// Runs the groups and waits for them.

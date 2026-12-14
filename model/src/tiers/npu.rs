@@ -582,6 +582,38 @@ mod imp {
         unsafe { t.npu.run(&g) }
     }
 
+    pub fn mix_open(
+        down: usize,
+        up: usize,
+        inj: Option<usize>,
+        cols: usize,
+        n: usize,
+        inv: f32,
+    ) -> Option<super::MixIo> {
+        let mut t = TIER.get()?.lock().unwrap();
+        if n < t.min_tokens {
+            return None;
+        }
+        let id = |p: usize| t.ids.get(&p).copied();
+        let (d, u) = (id(down)?, id(up)?);
+        let i = match inj {
+            Some(p) => id(p)?,
+            None => -1,
+        };
+        // SAFETY: the caller's contract (super::mix_open)
+        unsafe { t.npu.mix_open(d, u, i, cols, n, inv) }.map(|io| super::MixIo { x: io.x, g: io.g, inj: io.inj })
+    }
+
+    pub fn mix_compute() -> bool {
+        TIER.get().is_some_and(|t| t.lock().unwrap().npu.mix_compute())
+    }
+
+    pub fn mix_close() {
+        if let Some(t) = TIER.get() {
+            t.lock().unwrap().npu.mix_close();
+        }
+    }
+
     pub fn takes(at: &[usize], n: usize) -> bool {
         let Some(t) = TIER.get() else { return false };
         let t = t.lock().unwrap();
@@ -696,6 +728,13 @@ mod imp {
     pub fn takes(_: &[usize], _: usize) -> bool {
         false
     }
+    pub fn mix_open(_: usize, _: usize, _: Option<usize>, _: usize, _: usize, _: f32) -> Option<super::MixIo> {
+        None
+    }
+    pub fn mix_compute() -> bool {
+        false
+    }
+    pub fn mix_close() {}
     pub fn stats() -> Option<(f64, u64)> {
         None
     }
@@ -739,6 +778,37 @@ pub fn load(w: &crate::weights::Weights, n_layer: u32, groups: &[u32]) {
 /// nothing, otherwise, and the caller then runs its CPU path.
 pub fn apply(jobs: &mut [(Mat, &mut [f32])], x: &[f32], n: usize) -> bool {
     imp::apply(jobs, x, n)
+}
+
+/// A mixer graph's tensors at their host addresses: the input to fill (n x cols) and, after mix_compute, g (n x cols)
+/// and inj (n x the inject's rows; null without one), read in place until mix_close.
+#[derive(Clone, Copy)]
+pub struct MixIo {
+    pub x: *mut f32,
+    pub g: *const f32,
+    pub inj: *const f32,
+}
+
+/// Opens a hyper-connection mixer on the NPU as one graph over the matrices mapped at these addresses (down, up and
+/// an optional inject): g = up silu(inv down x) and inj = inject x, with x written and g read at the NPU's own
+/// tensors, so nothing is copied in or out. None when the tier is not up, n is under its min_tokens, a matrix was not
+/// uploaded or the graph cannot be made: the caller then uses apply or the CPU.
+///
+/// # Safety
+/// The pointers are valid only until mix_close; the caller writes all n x cols of x before mix_compute, reads g and
+/// inj only after it returned true, and calls mix_close before any other use of the tier.
+pub unsafe fn mix_open(down: usize, up: usize, inj: Option<usize>, cols: usize, n: usize, inv: f32) -> Option<MixIo> {
+    imp::mix_open(down, up, inj, cols, n, inv)
+}
+
+/// Computes the open mixer graph and waits for it; false when it could not be run.
+pub fn mix_compute() -> bool {
+    imp::mix_compute()
+}
+
+/// Ends the open mixer graph, if any.
+pub fn mix_close() {
+    imp::mix_close()
 }
 
 /// Whether apply would take a block of n tokens for the matrices mapped at these addresses: the tier is up, n is at

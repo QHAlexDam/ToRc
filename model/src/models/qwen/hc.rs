@@ -1401,22 +1401,37 @@ pub fn hc_mix(
     // TORC_NPU: whether the NPU takes this block's products (down, up and a quantised inject, uploaded with the dense
     // set, tiers/npu.rs). The streams are then not quantised on the CPU at all: the inject's 4 rows ride the down
     // product's graph, on the same f32 input
+    let at = |m: &MixW| match m {
+        MixW::Q { name, .. } => w.need(name).ok().map(|t| t.data.as_ptr() as usize),
+        _ => None,
+    };
+    let inj_at = mx.inj.as_ref().filter(|i| i.is_q()).map(|i| at(i));
     let npu_all = qpath && !mix_exact() && {
-        let at = |m: &MixW| match m {
-            MixW::Q { name, .. } => w.need(name).ok().map(|t| t.data.as_ptr() as usize),
-            _ => None,
-        };
         let mut ps = vec![at(&mx.down), at(&mx.up)];
-        if let Some(inj) = mx.inj.as_ref().filter(|i| i.is_q()) {
-            ps.push(at(inj));
-        }
+        ps.extend(inj_at);
         ps.iter().all(Option::is_some) && crate::npu::takes(&ps.into_iter().flatten().collect::<Vec<_>>(), nt)
     };
     let fuseq = *FUSEQ && qpath && !mix_exact() && !npu_all;
+    let inv = 1.0f32 / hc as f32;
+    // and as one graph with its tensors used in place (npu::mix_open; TORC_NPU_MIXG=0 keeps the two copied calls):
+    // the norm below writes the streams straight into the NPU's input, and the gate reads them and the up product
+    // back from there, so a block's streams are never copied in or out
+    static MIXG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_NPU_MIXG", "0"));
+    let mut io = match (npu_all && t0 == 0 && *MIXG, at(&mx.down), at(&mx.up)) {
+        // SAFETY: all n x d of x is written by the norm below before mix_compute, g and inj are read after it returned
+        // true, and mix_close is called before this function returns (nothing else uses the tier in between)
+        (true, Some(dn), Some(up)) => unsafe { crate::npu::mix_open(dn, up, inj_at.flatten(), d, nt, inv) },
+        _ => None,
+    };
     let mut xq_fused = fuseq.then(|| crate::scratch::buf::<kernels::mix::BlockX>("hc.mixq", nt * (d / 32)));
     // each stream normed with its weights (xn), and also at bf16 (b): one item per (token, stream)
     {
-        let (xp, bp) = (SyncPtr::new(&mut bufs.xn), SyncPtr::new(&mut bufs.b));
+        let xn_dst: &mut [f32] = match &io {
+            // SAFETY: the open graph's input, n x d floats (t0 is 0), this function's until mix_close
+            Some(m) => unsafe { std::slice::from_raw_parts_mut(m.x, n * d) },
+            None => &mut bufs.xn[..],
+        };
+        let (xp, bp) = (SyncPtr::new(xn_dst), SyncPtr::new(&mut bufs.b));
         let qp = xq_fused.as_mut().map(|q| SyncPtr::new(&mut q[..]));
         let norm = |i: usize| {
             let (j, s) = (t0 + i / hc, i % hc);
@@ -1431,8 +1446,10 @@ pub fn hc_mix(
                 kernels::mix::quantize(xr, q);
                 return;
             }
-            for k in 0..dm {
-                br[k] = to_bf16(xr[k]);
+            if !qpath {
+                for k in 0..dm {
+                    br[k] = to_bf16(xr[k]);
+                }
             }
         };
         // a short block (a draft check of 2 to 8 tokens) keeps one item per (token, stream) below: with one item per
@@ -1480,7 +1497,7 @@ pub fn hc_mix(
                         let sb = dm / 32;
                         // SAFETY: item jj owns token jj's blocks
                         kernels::mix::quantize(xr, unsafe { qp.slice(jj * (d / 32) + s * sb, sb) });
-                    } else {
+                    } else if !qpath {
                         for k in 0..dm {
                             br[k] = to_bf16(xr[k]);
                         }
@@ -1493,8 +1510,30 @@ pub fn hc_mix(
         }
     }
     prof.lap(0);
-    let inv = 1.0f32 / hc as f32;
-    if qpath {
+    if let Some(m) = io {
+        if crate::npu::mix_compute() {
+            from_npu = true;
+            // SAFETY: the computed graph's inject output, n x hc floats, and its input, n x d
+            unsafe {
+                if !m.inj.is_null() {
+                    bufs.inj[..n * hc].copy_from_slice(std::slice::from_raw_parts(m.inj, n * hc));
+                } else if let Some(inj) = &mx.inj {
+                    // an F32 inject: its 4 rows at bf16 on the normed streams, as below
+                    let x = std::slice::from_raw_parts(m.x, n * d);
+                    bf16_mm(inj.bf16().get(w), hc, d, x, &mut bufs.inj[..n * hc], nt);
+                }
+            }
+        } else {
+            // the CPU path below reads the streams from xn
+            // SAFETY: the graph's input as the norm wrote it, n x d floats
+            bufs.xn[..n * d].copy_from_slice(unsafe { std::slice::from_raw_parts(m.x, n * d) });
+            crate::npu::mix_close();
+            io = None;
+        }
+    }
+    if io.is_some() {
+        prof.lap(4);
+    } else if qpath {
         // the quantised mixers (MixW): the normed streams go in without rounding to bf16, and so does lo
         use kernels::mix::{BlockX, quantize};
         if mix_exact() {
@@ -1595,7 +1634,11 @@ pub fn hc_mix(
         prof.lap(4);
     }
     // the gated streams' mean, stream after stream, then the scale: one item per (token, 256 positions)
-    let (xn, g) = (&bufs.xn, &bufs.g);
+    let (xn, g): (&[f32], &[f32]) = match &io {
+        // SAFETY: the computed graph's input and its up product, n x d floats each, until mix_close below
+        Some(m) => unsafe { (std::slice::from_raw_parts(m.x, n * d), std::slice::from_raw_parts(m.g, n * d)) },
+        None => (&bufs.xn, &bufs.g),
+    };
     let mp = SyncPtr::new(mix);
     let pieces = dm.div_ceil(256);
     crate::pool::par_for(nt * pieces, &|i| {
@@ -1629,6 +1672,9 @@ pub fn hc_mix(
             o[k - c0] = acc * inv;
         }
     });
+    if io.is_some() {
+        crate::npu::mix_close();
+    }
     prof.lap(5);
 }
 

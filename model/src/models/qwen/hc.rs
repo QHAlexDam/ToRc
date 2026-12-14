@@ -398,6 +398,11 @@ impl Bf16 {
         Ok(Bf16 { name: name.to_string(), own, rows: d1, cols: d0 })
     }
 
+    /// The file's tensor this matrix is (or was made from).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn get<'a>(&'a self, w: &'a Weights) -> &'a [u16] {
         if !self.own.is_empty() {
             return &self.own;
@@ -1401,14 +1406,18 @@ pub fn hc_mix(
     // TORC_NPU: whether the NPU takes this block's products (down, up and a quantised inject, uploaded with the dense
     // set, tiers/npu.rs). The streams are then not quantised on the CPU at all: the inject's 4 rows ride the down
     // product's graph, on the same f32 input
-    let at = |m: &MixW| match m {
-        MixW::Q { name, .. } => w.need(name).ok().map(|t| t.data.as_ptr() as usize),
-        _ => None,
+    // (a bf16 mixer too: the NPU holds the file's own matrix, whatever its type, and multiplies the f32 streams by it)
+    let at = |m: &MixW| {
+        let name = match m {
+            MixW::Q { name, .. } => name.as_str(),
+            MixW::Bf16(b) => b.name(),
+        };
+        w.need(name).ok().map(|t| t.data.as_ptr() as usize)
     };
-    let inj_at = mx.inj.as_ref().filter(|i| i.is_q()).map(|i| at(i));
+    let inj_at = mx.inj.as_ref().map(|i| at(i));
     // TORC_NPU_INJ=0: the inject stays on the CPU, on the quantised streams (the path before 14 Dec 2026)
     static NPU_INJ: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_NPU_INJ", "0"));
-    let npu_all = *NPU_INJ && qpath && !mix_exact() && {
+    let npu_all = *NPU_INJ && !mix_exact() && {
         let mut ps = vec![at(&mx.down), at(&mx.up)];
         ps.extend(inj_at);
         ps.iter().all(Option::is_some) && crate::npu::takes(&ps.into_iter().flatten().collect::<Vec<_>>(), nt)
@@ -1433,6 +1442,8 @@ pub fn hc_mix(
             Some(m) => unsafe { std::slice::from_raw_parts_mut(m.x, n * d) },
             None => &mut bufs.xn[..],
         };
+        // with the graph open nothing reads the bf16 copy
+        let in_place = io.is_some();
         let (xp, bp) = (SyncPtr::new(xn_dst), SyncPtr::new(&mut bufs.b));
         let qp = xq_fused.as_mut().map(|q| SyncPtr::new(&mut q[..]));
         let norm = |i: usize| {
@@ -1448,7 +1459,7 @@ pub fn hc_mix(
                 kernels::mix::quantize(xr, q);
                 return;
             }
-            if !qpath {
+            if !qpath && !in_place {
                 for k in 0..dm {
                     br[k] = to_bf16(xr[k]);
                 }
@@ -1499,7 +1510,7 @@ pub fn hc_mix(
                         let sb = dm / 32;
                         // SAFETY: item jj owns token jj's blocks
                         kernels::mix::quantize(xr, unsafe { qp.slice(jj * (d / 32) + s * sb, sb) });
-                    } else if !qpath {
+                    } else if !qpath && !in_place {
                         for k in 0..dm {
                             br[k] = to_bf16(xr[k]);
                         }
@@ -1529,6 +1540,12 @@ pub fn hc_mix(
             // the CPU path below reads the streams from xn
             // SAFETY: the graph's input as the norm wrote it, n x d floats
             bufs.xn[..n * d].copy_from_slice(unsafe { std::slice::from_raw_parts(m.x, n * d) });
+            if !qpath {
+                // and the bf16 mixers read their bf16 copy, which the norm left out
+                for i in 0..n * d {
+                    bufs.b[i] = to_bf16(bufs.xn[i]);
+                }
+            }
             crate::npu::mix_close();
             io = None;
         }
@@ -1559,7 +1576,7 @@ pub fn hc_mix(
             // TORC_NPU: a prompt block's down product on the NPU (the mixers go up at load with the dense set, see
             // tiers/npu.rs), from the normed streams in f32, and a quantised inject with it in the same graph
             let inj_q = mx.inj.as_ref().filter(|i| i.is_q());
-            let (npu_down, npu_inj) = match (npu_all, inj_q) {
+            let (npu_down, npu_inj) = match (npu_all && *NPU_INJ, inj_q) {
                 (true, Some(MixW::Q { name: dn, .. })) => {
                     let MixW::Q { name, .. } = &mx.down else { unreachable!("npu_all: a quantised down") };
                     match (w.need(name), w.need(dn)) {

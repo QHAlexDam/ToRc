@@ -106,8 +106,8 @@ Change one thing at a time and measure each change (section 7). In this order:
 4. Snapdragon X NPU: `TORC_NPU=1` reads prompts faster. torc-server counts the experts in use and the NPU takes the most
    used ones from the next load on (the first session is slower than later ones; `TORC_NPU_HOT=0` turns that off). On
    two machines each one does this for its own layers. It is not bit-exact, so it only touches prompts, never replies. Run `npucheck` first. On one machine
-   with a `qwen35moe` model held whole in memory, the NPU's defaults are blocks of 1024 and 32 hot experts a layer
-   (16 without 8 GB to spare); other models keep 256 and 16.
+   with a `qwen35moe` model held whole in memory, the NPU's defaults are blocks of 2048 and 32 hot experts a layer
+   (16 without 8 GB to spare), and with a `qwen4exp` model blocks of 2048 and 24 (16 likewise); other models keep 256 and 16.
 5. GPU (in the release zips, or built with the gpu feature): `TORC_GPU_ATTN=1` shares long prompts' attention between the GPU and the CPU,
    learning the split per machine. Not bit-exact, prompts only, a gain from a few thousand tokens of prompt. If the card
    runs out of memory, the tier switches off for the rest of the run and the CPU carries on.

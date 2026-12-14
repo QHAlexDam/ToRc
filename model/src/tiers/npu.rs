@@ -66,6 +66,13 @@ mod imp {
         "ffn_down.weight",
     ];
 
+    /// TORC_NPU_NATIVE=1 (with a runtime that takes them, GenieX v0.13.0's): a weight in one of these types goes to the
+    /// NPU as it is instead of as a Q8_0 copy (exact, and smaller). Off by default: the older runtime refuses them.
+    fn native_ext(ty: u32) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_NPU_NATIVE"));
+        *ON && kernels::npu::NATIVE_EXT.contains(&(ty as i32))
+    }
+
     /// A matrix's rows as Q8_0: dequantised, then per 32 weights d = amax / 127 (as fp16) and q = round-to-even(v / d).
     /// This is lossy, so it is only for a type the NPU does not take (the 35B's Q4_1 downs); IQ4_NL (Flash Next's
     /// experts) converts exactly instead.
@@ -158,7 +165,7 @@ mod imp {
                     // Q5_0 (a GGUF's shared experts) and IQ4_NL exactly, the K-quants, IQ4_XS and BF16 by requantising
                     // (as the hot experts already are). Before 14 Dec 2026 only Q5_0 was copied, so a GSQ Qwen4's
                     // delta-net, ssm_out and attention products (Q4_K/Q5_K/IQ4_XS/BF16) never reached the NPU
-                    let native = matches!(t.t.ty, 0 | 1 | 2 | 8 | 14);
+                    let native = matches!(t.t.ty, 0 | 1 | 2 | 8 | 14) || native_ext(t.t.ty);
                     let copy_ok =
                         !native && cols.is_multiple_of(32) && kernels::dequant::block_geometry(t.t.ty).is_some();
                     let (ty, ptr) = if copy_ok {
@@ -207,7 +214,7 @@ mod imp {
                 // any of the three in a type the NPU cannot take goes up as a Q8_0 copy (the NPU refuses raw IQ4_NL;
                 // IQ4_NL to Q8_0 is exact, with the same scale and each code an int8)
                 let mut put = |mx: &Mat, copy: bool| {
-                    if matches!(mx.ty, 2 | 8 | 14) && !copy {
+                    if (matches!(mx.ty, 2 | 8 | 14) || native_ext(mx.ty)) && !copy {
                         (mx.ty, mx.data.as_ptr())
                     } else {
                         conv.push(to_q8_0(mx));

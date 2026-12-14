@@ -11,6 +11,11 @@
 
 use super::ggml::{self, Alloc, Buffer, Ctx, Ggml, T};
 use std::sync::mpsc;
+
+/// Types a newer Hexagon runtime takes as they are (llama.cpp's backend at 56354d, GenieX v0.13.0): Q4_1, Q5_0, Q5_1,
+/// Q2_K..Q5_K, IQ2_XXS, IQ4_NL, BF16, MXFP4. The caller only hands them over with TORC_NPU_NATIVE=1 (model/tiers/npu.rs);
+/// an older runtime refuses them at the upload and they stay on the CPU.
+pub const NATIVE_EXT: [i32; 11] = [3, 6, 7, 10, 11, 12, 13, 16, 20, 30, 39];
 use std::time::Instant;
 
 /// One product of a group: weight id w, with the output rows written at y[t * y_stride ..] for token t (a y_stride of 0
@@ -182,8 +187,8 @@ impl Npu {
         self.min_tokens
     }
 
-    /// Records a weight (ggml type 0 F32, 1 F16, 2 Q4_0, 8 Q8_0 or 14 Q6_K; rows = outputs) and returns its id, or
-    /// None.
+    /// Records a weight (ggml type 0 F32, 1 F16, 2 Q4_0, 8 Q8_0 or 14 Q6_K, or one of NATIVE_EXT; rows = outputs) and
+    /// returns its id, or None. Whether the runtime really takes a type is asked at the upload (supports).
     ///
     /// # Safety
     /// w must hold the matrix and stay valid and unchanged until [`Npu::upload`] returns.
@@ -191,7 +196,7 @@ impl Npu {
         let ty = ty as i32;
         if !self.wctx.is_empty()
             || w.is_null()
-            || ![ggml::F32, ggml::F16, ggml::Q4_0, ggml::Q8_0, ggml::Q6_K].contains(&ty)
+            || ![ggml::F32, ggml::F16, ggml::Q4_0, ggml::Q8_0, ggml::Q6_K].contains(&ty) && !NATIVE_EXT.contains(&ty)
         {
             return None;
         }

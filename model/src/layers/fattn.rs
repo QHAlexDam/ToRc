@@ -820,6 +820,17 @@ pub(crate) fn q8_on() -> bool {
     }
 }
 
+/// TORC_ATTN_Q8's value sums in half precision (neon::q8_values_h): on where the processor has fp16, unless
+/// TORC_ATTN_Q8_F16=0, which keeps them in f32 (neon::q8_values). Fixed at the first call, so a run takes one of the
+/// two throughout and a token gives the same bits alone or in a block.
+#[cfg(target_arch = "aarch64")]
+fn q8_half_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::arch::is_aarch64_feature_detected!("fp16") && !crate::switches::is("TORC_ATTN_Q8_F16", "0")
+    });
+    *ON
+}
+
 /// Tests only: TORC_ATTN_Q8 on without the environment (set while holding pool::one_caller, as TEST_DENSE).
 #[cfg(all(test, target_arch = "aarch64"))]
 static TEST_Q8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1531,7 +1542,11 @@ impl Fattn {
                     let (nb, nh, c8) = (hd / neon::Q8B, self.n_head, &kv.q8);
                     let mut at = crate::scratch::buf::<u16>("fattn.gat", PAGE);
                     let mut vsl = crate::scratch::buf::<f32>("fattn.q8vs", nb * PAGE);
-                    let mut wb = crate::scratch::buf::<f32>("fattn.q8w", 8 * PAGE);
+                    // the value sums in half precision where the processor has it (q8_half_on), with the weights at
+                    // half precision in wh; else in f32, with the scaled weights in wb
+                    let half = q8_half_on();
+                    let mut wb = crate::scratch::buf::<f32>("fattn.q8w", if half { 0 } else { 8 * PAGE });
+                    let mut wh = crate::scratch::buf::<u16>("fattn.q8wh", if half { 8 * PAGE } else { 0 });
                     for tok in first..j1 {
                         let (ts0, ts1) = ((tok - first) * heads, (tok - first + 1) * heads);
                         let Some((from, to)) = seen(tok) else {
@@ -1610,6 +1625,8 @@ impl Fattn {
                                             &mut sc,
                                             &vsl,
                                             &mut wb,
+                                            &mut wh,
+                                            half,
                                             std::array::from_fn(outs),
                                         ),
                                     )
@@ -2863,12 +2880,228 @@ mod neon {
         }
     }
 
+    /// Eight sixteen-bit integers as half-precision floats (SCVTF on .8h, exact for an int8's range). The half-precision
+    /// registers here are held as uint16x8_t: the bits, which only these instructions read as floats.
+    #[inline]
+    #[target_feature(enable = "fp16")]
+    unsafe fn h_from_i16(x: int16x8_t) -> uint16x8_t {
+        let r: uint16x8_t;
+        unsafe {
+            std::arch::asm!("scvtf {r:v}.8h, {x:v}.8h", r = out(vreg) r, x = in(vreg) x,
+                options(pure, nomem, nostack));
+        }
+        r
+    }
+
+    /// Four floats rounded to half precision (FCVTN, to nearest).
+    #[inline]
+    #[target_feature(enable = "fp16")]
+    unsafe fn h_from_f32(x: float32x4_t) -> uint16x4_t {
+        let r: uint16x4_t;
+        unsafe {
+            std::arch::asm!("fcvtn {r:v}.4h, {x:v}.4s", r = out(vreg) r, x = in(vreg) x,
+                options(pure, nomem, nostack));
+        }
+        r
+    }
+
+    /// Eight half-precision floats as f32 (FCVTL / FCVTL2, exact): lanes 0-3 and 4-7.
+    #[inline]
+    #[target_feature(enable = "fp16")]
+    unsafe fn h_to_f32(x: uint16x8_t) -> (float32x4_t, float32x4_t) {
+        let (lo, hi): (float32x4_t, float32x4_t);
+        unsafe {
+            std::arch::asm!("fcvtl {lo:v}.4s, {x:v}.4h", "fcvtl2 {hi:v}.4s, {x:v}.8h",
+                lo = out(vreg) lo, hi = out(vreg) hi, x = in(vreg) x, options(pure, nomem, nostack));
+        }
+        (lo, hi)
+    }
+
+    /// FMLA in half precision by one lane of w: acc.8h += v.8h x w.h[lane], fused. A function a lane, since the lane
+    /// is part of the instruction; the lane's register is one of the low sixteen, which this form of it requires.
+    macro_rules! h_fmla {
+        ($name:ident, $asm:literal) => {
+            #[inline]
+            #[target_feature(enable = "fp16")]
+            unsafe fn $name(mut acc: uint16x8_t, v: uint16x8_t, w: uint16x8_t) -> uint16x8_t {
+                unsafe {
+                    std::arch::asm!($asm, acc = inout(vreg) acc, v = in(vreg) v, w = in(vreg_low16) w,
+                        options(pure, nomem, nostack));
+                }
+                acc
+            }
+        };
+    }
+    h_fmla!(h_fmla0, "fmla {acc:v}.8h, {v:v}.8h, {w:v}.h[0]");
+    h_fmla!(h_fmla1, "fmla {acc:v}.8h, {v:v}.8h, {w:v}.h[1]");
+    h_fmla!(h_fmla2, "fmla {acc:v}.8h, {v:v}.8h, {w:v}.h[2]");
+    h_fmla!(h_fmla3, "fmla {acc:v}.8h, {v:v}.8h, {w:v}.h[3]");
+    h_fmla!(h_fmla4, "fmla {acc:v}.8h, {v:v}.8h, {w:v}.h[4]");
+    h_fmla!(h_fmla5, "fmla {acc:v}.8h, {v:v}.8h, {w:v}.h[5]");
+    h_fmla!(h_fmla6, "fmla {acc:v}.8h, {v:v}.8h, {w:v}.h[6]");
+    h_fmla!(h_fmla7, "fmla {acc:v}.8h, {v:v}.8h, {w:v}.h[7]");
+
+    /// FMUL in half precision by one lane of w: v.8h x w.h[lane], rounded to nearest. A function a lane, as h_fmla.
+    macro_rules! h_fmul {
+        ($name:ident, $asm:literal) => {
+            #[inline]
+            #[target_feature(enable = "fp16")]
+            unsafe fn $name(v: uint16x8_t, w: uint16x8_t) -> uint16x8_t {
+                let r: uint16x8_t;
+                unsafe {
+                    std::arch::asm!($asm, r = out(vreg) r, v = in(vreg) v, w = in(vreg_low16) w,
+                        options(pure, nomem, nostack));
+                }
+                r
+            }
+        };
+    }
+    h_fmul!(h_fmul0, "fmul {r:v}.8h, {v:v}.8h, {w:v}.h[0]");
+    h_fmul!(h_fmul1, "fmul {r:v}.8h, {v:v}.8h, {w:v}.h[1]");
+    h_fmul!(h_fmul2, "fmul {r:v}.8h, {v:v}.8h, {w:v}.h[2]");
+    h_fmul!(h_fmul3, "fmul {r:v}.8h, {v:v}.8h, {w:v}.h[3]");
+    h_fmul!(h_fmul4, "fmul {r:v}.8h, {v:v}.8h, {w:v}.h[4]");
+    h_fmul!(h_fmul5, "fmul {r:v}.8h, {v:v}.8h, {w:v}.h[5]");
+    h_fmul!(h_fmul6, "fmul {r:v}.8h, {v:v}.8h, {w:v}.h[6]");
+    h_fmul!(h_fmul7, "fmul {r:v}.8h, {v:v}.8h, {w:v}.h[7]");
+
+    /// The list entries q8_values_h sums in half precision before it widens the sum to f32 (a multiple of 8). A
+    /// half-precision sum keeps 11 bits, so each add can lose up to 2^-11 of the sum; 64 of them in a row stay well
+    /// under the int8 rows' own rounding (about 0.2% of the run's sum as a typical error, against int8's 0.4%).
+    pub(super) const Q8H_RUN: usize = 64;
+
+    /// q8_values in half precision (fp16), eight numbers to an instruction where f32 takes four: the same sums, to
+    /// half precision's rounding. Each slot's weights go to half precision once (into wh; they are at most 1). Then
+    /// block by block: the entries' value scales of the block are divided by the largest of them (vmax), so that a
+    /// scaled number is at most 127 and a run's sum at most Q8H_RUN x 127, far inside half precision's range whatever
+    /// the values' size. The block's numbers go eight at a time: eight entries' int8 numbers are converted (exactly)
+    /// and multiplied by their scales once for every slot, and each slot adds them by its eight weights; after
+    /// Q8H_RUN entries the sums are widened and added to f32 sums, which are multiplied by vmax at the end. The list
+    /// is padded to a multiple of 8 with entries of weight 0 and scale 0, which add nothing. A slot's sums are its
+    /// own in list order, so its bits do not depend on its batch. A block whose scales are all 0 gives zeros.
+    ///
+    /// The result differs from the f64 sum of weight x scale x number by at most (Q8H_RUN + 4) x 2^-11 of the sum
+    /// of their magnitudes (each of a run's adds loses at most 2^-11 of it, and so do the weight's, the scale's and
+    /// the scaled number's roundings), and typically by a tenth of that.
+    ///
+    /// # Safety
+    /// The processor has fp16; rows base + at[c] of v, at.len() rounded up to 8 numbers of each of w's and wh's NS rows
+    /// and of each of vsl's hd / Q8B rows (PAGE apart), and hd numbers of each output are in bounds.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "fp16")]
+    pub(super) unsafe fn q8_values_h<const NS: usize>(
+        v: *const i8,
+        base: usize,
+        at: &[u16],
+        hd: usize,
+        w: *const f32,
+        vsl: *const f32,
+        wh: *mut u16,
+        out: [*mut f32; NS],
+    ) {
+        unsafe {
+            let (cnt, nb) = (at.len(), hd / Q8B);
+            let cnt8 = cnt.div_ceil(8) * 8;
+            assert!(cnt > 0 && cnt8 <= PAGE);
+            for s in 0..NS {
+                let mut c = 0;
+                while c < cnt8 {
+                    vst1_u16(wh.add(s * PAGE + c), h_from_f32(vld1q_f32(w.add(s * PAGE + c))));
+                    c += 4;
+                }
+                for c in cnt..cnt8 {
+                    *wh.add(s * PAGE + c) = 0;
+                }
+            }
+            // the block's scales over vmax at half precision, entry by entry
+            let mut sh = [0u16; PAGE];
+            for b in 0..nb {
+                let col = vsl.add(b * PAGE);
+                let mut vmax = 0.0f32;
+                for c in 0..cnt {
+                    let x = *col.add(c);
+                    if x > vmax {
+                        vmax = x;
+                    }
+                }
+                if vmax == 0.0 {
+                    for o in out {
+                        std::ptr::write_bytes(o.add(b * Q8B), 0, Q8B);
+                    }
+                    continue;
+                }
+                let inv = vdupq_n_f32(1.0 / vmax);
+                let mut c = 0;
+                while c < cnt8 {
+                    vst1_u16(sh.as_mut_ptr().add(c), h_from_f32(vmulq_f32(vld1q_f32(col.add(c)), inv)));
+                    c += 4;
+                }
+                for x in &mut sh[cnt..cnt8] {
+                    *x = 0;
+                }
+                let mut i = b * Q8B;
+                while i < (b + 1) * Q8B {
+                    let mut lo = [vdupq_n_f32(0.0); NS];
+                    let mut hi = [vdupq_n_f32(0.0); NS];
+                    let mut t = 0;
+                    while t < cnt8 {
+                        let run_end = (t + Q8H_RUN).min(cnt8);
+                        let mut a = [vdupq_n_u16(0); NS];
+                        while t < run_end {
+                            // eight entries' numbers i..i + 8 times their scales, for every slot (an entry past the
+                            // list reads the last row, with scale 0)
+                            let st = vld1q_u16(sh.as_ptr().add(t));
+                            let mut x = [vdupq_n_u16(0); 8];
+                            for (k, xk) in x.iter_mut().enumerate() {
+                                let r = base + at[(t + k).min(cnt - 1)] as usize;
+                                *xk = h_from_i16(vmovl_s8(vld1_s8(v.add(r * hd + i))));
+                            }
+                            x[0] = h_fmul0(x[0], st);
+                            x[1] = h_fmul1(x[1], st);
+                            x[2] = h_fmul2(x[2], st);
+                            x[3] = h_fmul3(x[3], st);
+                            x[4] = h_fmul4(x[4], st);
+                            x[5] = h_fmul5(x[5], st);
+                            x[6] = h_fmul6(x[6], st);
+                            x[7] = h_fmul7(x[7], st);
+                            for s in 0..NS {
+                                let wt = vld1q_u16(wh.add(s * PAGE + t));
+                                let mut y = a[s];
+                                y = h_fmla0(y, x[0], wt);
+                                y = h_fmla1(y, x[1], wt);
+                                y = h_fmla2(y, x[2], wt);
+                                y = h_fmla3(y, x[3], wt);
+                                y = h_fmla4(y, x[4], wt);
+                                y = h_fmla5(y, x[5], wt);
+                                y = h_fmla6(y, x[6], wt);
+                                y = h_fmla7(y, x[7], wt);
+                                a[s] = y;
+                            }
+                            t += 8;
+                        }
+                        for s in 0..NS {
+                            let (l, h) = h_to_f32(a[s]);
+                            lo[s] = vaddq_f32(lo[s], l);
+                            hi[s] = vaddq_f32(hi[s], h);
+                        }
+                    }
+                    for s in 0..NS {
+                        vst1q_f32(out[s].add(i), vmulq_n_f32(lo[s], vmax));
+                        vst1q_f32(out[s].add(i + 4), vmulq_n_f32(hi[s], vmax));
+                    }
+                    i += 8;
+                }
+            }
+        }
+    }
+
     /// step_list for TORC_ATTN_Q8: one batch of NS slots over a token's list of picked positions of a page, read
     /// from the cache's int8 copy where they lie (k, ks and v are the copy's; entry c is row base + at[c]). The scores
     /// (q8_scores, over the slots' int8 queries qi and their block scales qs), each slot's weights (weights_list as on
-    /// every list path, with value scales of 1: the copy's block scales hold the rows' own) and the values (q8_values,
-    /// vsl being the entries' value block scales a column a block, wb scratch of NS rows of PAGE). Returns each slot's
-    /// largest score and weight sum; the values are written from 0.
+    /// every list path, with value scales of 1: the copy's block scales hold the rows' own) and the values (vsl
+    /// being the entries' value block scales a column a block): in half precision when `half` is set (q8_values_h,
+    /// with wh as its scratch of NS rows of PAGE; the caller has found fp16), else in f32 (q8_values, with wb as its
+    /// scratch of the same size). Returns each slot's largest score and weight sum; the values are written from 0.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     pub(super) fn q8_step_list<const NS: usize>(
@@ -2884,6 +3117,8 @@ mod neon {
         sc: &mut [f32],
         vsl: &[f32],
         wb: &mut [f32],
+        wh: &mut [u16],
+        half: bool,
         out: [&mut [f32]; NS],
     ) -> [(f32, f32); NS] {
         let (cnt, nb) = (at.len(), hd / Q8B);
@@ -2891,7 +3126,9 @@ mod neon {
         // the list is increasing, so its last entry is the farthest row
         let end = base + at[cnt - 1] as usize + 1;
         assert!(at[cnt - 1] as usize <= PAGE - 1 && k.len() >= end * hd && v.len() >= end * hd && ks.len() >= end * nb);
-        assert!(sc.len() >= NS * PAGE && wb.len() >= NS * PAGE && vsl.len() >= nb * PAGE);
+        assert!(sc.len() >= NS * PAGE && vsl.len() >= nb * PAGE);
+        assert!(if half { wh.len() >= NS * PAGE } else { wb.len() >= NS * PAGE });
+        assert!(!half || std::arch::is_aarch64_feature_detected!("fp16"));
         assert!(qi.iter().all(|q| q.len() >= hd) && qs.iter().all(|q| q.len() >= nb));
         assert!(out.iter().all(|o| o.len() >= hd) && std::arch::is_aarch64_feature_detected!("dotprod"));
         // SAFETY: dotprod is there, and the rows, the queries, their scales and the scores' rows are in bounds (all
@@ -2910,19 +3147,15 @@ mod neon {
             )
         };
         let st = std::array::from_fn(|s| weights_list(&mut sc[s * PAGE..(s + 1) * PAGE], at, &Q8_ONES));
-        // SAFETY: the rows, the weights' and the scratch's rows of PAGE (cnt rounded up to 4 is at most PAGE), the
-        // scales' columns and the output rows are in bounds (checked above)
+        let op = out.map(|o| o.as_mut_ptr());
+        // SAFETY (both): the rows, the weights' and the scratch's rows of PAGE (cnt rounded up to 8 is at most PAGE),
+        // the scales' columns and the output rows are in bounds (checked above); fp16 is there when half is set
         unsafe {
-            q8_values::<NS>(
-                v.as_ptr(),
-                base,
-                at,
-                hd,
-                sc.as_ptr(),
-                vsl.as_ptr(),
-                wb.as_mut_ptr(),
-                out.map(|o| o.as_mut_ptr()),
-            )
+            if half {
+                q8_values_h::<NS>(v.as_ptr(), base, at, hd, sc.as_ptr(), vsl.as_ptr(), wh.as_mut_ptr(), op)
+            } else {
+                q8_values::<NS>(v.as_ptr(), base, at, hd, sc.as_ptr(), vsl.as_ptr(), wb.as_mut_ptr(), op)
+            }
         };
         st
     }
@@ -4160,6 +4393,52 @@ mod tests {
                 assert!((got as f64 - d).abs() <= 1e-4 * vtop, "hd {hd}: value {i}: {got} for {d}");
             }
             assert!((0..hd).all(|d| out1[d].to_bits() == out[5 * hd + d].to_bits()), "hd {hd}: values of a slot alone");
+            // the half-precision sums: within their stated bound of the definition, (Q8H_RUN + 4) x 2^-11 of the
+            // sum of the terms' magnitudes; far closer than that on the whole; and a slot alone the same bits
+            if !std::arch::is_aarch64_feature_detected!("fp16") {
+                continue;
+            }
+            let mut wh = vec![0u16; 8 * PAGE];
+            let (mut outh, mut outh1) = (vec![0f32; 8 * hd], vec![0f32; hd]);
+            let oph = outh.as_mut_ptr();
+            // SAFETY: fp16 is there (checked above); the rest as for q8_values
+            unsafe {
+                let ops: [*mut f32; 8] = std::array::from_fn(|h| oph.add(h * hd));
+                neon::q8_values_h::<8>(c8.v.as_ptr(), base, &at, hd, w.as_ptr(), vsl.as_ptr(), wh.as_mut_ptr(), ops);
+                neon::q8_values_h::<1>(
+                    c8.v.as_ptr(),
+                    base,
+                    &at,
+                    hd,
+                    w.as_ptr().add(5 * PAGE),
+                    vsl.as_ptr(),
+                    wh.as_mut_ptr(),
+                    [outh1.as_mut_ptr()],
+                );
+            }
+            let mut vabs = vec![0f64; 8 * hd];
+            for h in 0..8 {
+                for (c, &i) in at.iter().enumerate() {
+                    let r = base + i as usize;
+                    for d in 0..hd {
+                        vabs[h * hd + d] +=
+                            w[h * PAGE + c] as f64 * c8.vs[r * nb + d / 32] as f64 * (c8.v[r * hd + d] as f64).abs();
+                    }
+                }
+            }
+            let bound = (neon::Q8H_RUN + 4) as f64 / 2048.0;
+            let (mut e2, mut d2) = (0f64, 0f64);
+            for (i, (&got, &d)) in outh.iter().zip(&vdef).enumerate() {
+                let e = (got as f64 - d).abs();
+                assert!(e <= bound * vabs[i] + 1e-5 * vtop, "hd {hd}: half value {i}: {got} for {d}");
+                e2 += e * e;
+                d2 += d * d;
+            }
+            assert!(e2.sqrt() <= 5e-3 * d2.sqrt(), "hd {hd}: half values' rms error {} of {}", e2.sqrt(), d2.sqrt());
+            assert!(
+                (0..hd).all(|d| outh1[d].to_bits() == outh[5 * hd + d].to_bits()),
+                "hd {hd}: half values of a slot alone"
+            );
         }
     }
 

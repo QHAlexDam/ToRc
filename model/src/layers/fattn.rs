@@ -2706,8 +2706,40 @@ mod neon {
     /// TORC_ATTN_Q8: the numbers a scale covers (attn::Q8_BLOCK).
     pub(super) const Q8B: usize = crate::attn::Q8_BLOCK;
 
-    /// The value scales weights_list is given on the Q8 path, whose block scales hold the rows' own: all 1.
-    static Q8_ONES: [f32; PAGE] = [1.0; PAGE];
+    /// TORC_ATTN_Q8's weights over a list: row[..cnt] holds a slot's scores of the list's entries, and gets their
+    /// weights in place, expf(score - largest) or +0 below the floor, as weights_list gives (each weight the same
+    /// bits); returns the largest score and the weight sum. What weights_list does one entry at a time to match the
+    /// whole-page path's bits (a lane by page offset, the value scale) is not needed here: the largest score and the
+    /// sum are taken four entries to a register, the sum as four lanes in list order added at the end, and the
+    /// copy's block scales hold the values' scales. The entries past cnt, to a multiple of 4, are set to -inf first,
+    /// so they weigh +0. The sum depends on the list alone, so a token gives the same bits alone or in a block.
+    #[inline(always)]
+    pub(super) fn q8_weights(row: &mut [f32], cnt: usize) -> (f32, f32) {
+        let cnt4 = cnt.div_ceil(4) * 4;
+        assert!(cnt > 0 && row.len() >= cnt4);
+        row[cnt..cnt4].fill(f32::NEG_INFINITY);
+        let p = row.as_mut_ptr();
+        // SAFETY: row holds cnt rounded up to 4 numbers (checked)
+        unsafe {
+            let mut mx = vdupq_n_f32(f32::NEG_INFINITY);
+            let mut c = 0;
+            while c < cnt4 {
+                mx = vmaxnmq_f32(mx, vld1q_f32(p.add(c)));
+                c += 4;
+            }
+            let m = vmaxnmvq_f32(mx);
+            let (top, floor) = (vdupq_n_f32(m), vdupq_n_f32(crate::act::EXP_MIN));
+            let mut sum = vdupq_n_f32(0.0);
+            let mut c = 0;
+            while c < cnt4 {
+                let w = soft4(vld1q_f32(p.add(c)), top, floor);
+                sum = vaddq_f32(sum, w);
+                vst1q_f32(p.add(c), w);
+                c += 4;
+            }
+            (m, vaddvq_f32(sum))
+        }
+    }
 
     /// Query rows as int8 with a scale per Q8B numbers (the block's largest magnitude / 127, each number rounded to
     /// the nearest step, ties to even; a block of zeros gets scale 0): q[i] is about qi[i] x qs[i / Q8B].
@@ -3097,8 +3129,8 @@ mod neon {
 
     /// step_list for TORC_ATTN_Q8: one batch of NS slots over a token's list of picked positions of a page, read
     /// from the cache's int8 copy where they lie (k, ks and v are the copy's; entry c is row base + at[c]). The scores
-    /// (q8_scores, over the slots' int8 queries qi and their block scales qs), each slot's weights (weights_list as on
-    /// every list path, with value scales of 1: the copy's block scales hold the rows' own) and the values (vsl
+    /// (q8_scores, over the slots' int8 queries qi and their block scales qs), each slot's weights (q8_weights; no
+    /// value scale goes into them, as the copy's block scales hold the rows' own) and the values (vsl
     /// being the entries' value block scales a column a block): in half precision when `half` is set (q8_values_h,
     /// with wh as its scratch of NS rows of PAGE; the caller has found fp16), else in f32 (q8_values, with wb as its
     /// scratch of the same size). Returns each slot's largest score and weight sum; the values are written from 0.
@@ -3146,7 +3178,7 @@ mod neon {
                 sc.as_mut_ptr(),
             )
         };
-        let st = std::array::from_fn(|s| weights_list(&mut sc[s * PAGE..(s + 1) * PAGE], at, &Q8_ONES));
+        let st = std::array::from_fn(|s| q8_weights(&mut sc[s * PAGE..(s + 1) * PAGE], cnt));
         let op = out.map(|o| o.as_mut_ptr());
         // SAFETY (both): the rows, the weights' and the scratch's rows of PAGE (cnt rounded up to 8 is at most PAGE),
         // the scales' columns and the output rows are in bounds (checked above); fp16 is there when half is set
@@ -4353,6 +4385,14 @@ mod tests {
                 }
             }
             assert!((0..cnt).all(|c| one[c].to_bits() == sc[5 * PAGE + c].to_bits()), "hd {hd}: a slot alone differs");
+            // the weights over the list: weights_list's largest score and weights to the bit, and its sum to within
+            // the order of the adds
+            let (mut wa, mut wl) = (sc[..PAGE].to_vec(), sc[..PAGE].to_vec());
+            let (m1, s1) = neon::q8_weights(&mut wa, cnt);
+            let (m2, s2) = neon::weights_list(&mut wl, &at, &[1.0f32; PAGE]);
+            assert!(m1.to_bits() == m2.to_bits() && (s1 - s2).abs() <= 1e-5 * s2, "hd {hd}: {m1} {s1}, {m2} {s2}");
+            assert!((0..cnt).all(|c| wa[c].to_bits() == wl[c].to_bits()), "hd {hd}: a weight differs");
+            assert!(wa[cnt..cnt.div_ceil(4) * 4].iter().all(|&x| x == 0.0), "hd {hd}: a weight past the list");
             // the values, with weights of any size
             let w: Vec<f32> = (0..8 * PAGE).map(|_| rnd(&mut s).abs()).collect();
             let mut vsl = vec![0f32; nb * PAGE];

@@ -119,6 +119,7 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_NPU_PROFILE`, `TORC_NPU_HOT`, `TORC_NPU_HOT_MIN`, `TORC_NPU_PAD` | setting: `TORC_NPU_PROFILE`, `TORC_NPU_HOT`; the rest development | hot experts on the NPU: a usage file to take them from (default: the one this machine keeps for the model, on one machine or two), how many a layer (16, or 32 on one machine with the Qwen3.6-35B and the other Qwen3.5 / 3.6 MoE models when the whole model fits with 8 GB to spare, or 24 with Qwen4 under the same condition; `0` none) |
 | `TORC_NPU_ASYNC`, `TORC_NPU_GUIDED`, `TORC_NPU_WARM`, `TORC_NPU_Q8`, `TORC_NPU_HEAD`, `TORC_NPU_HELPER_PRIO` | development | scheduling and form of the NPU work |
 | `TORC_NPU_SHARED` | development | `0` keeps the shared expert on the CPU |
+| `TORC_MOE_CACHE_SUB` | development | the tokens a piece holds when a block of more than 512 goes through the expert-cache path (default 256; `0`: the whole block at once); same bits |
 | `TORC_NPU_PARCOPY` | development | `1`: a big NPU graph's copies in and out split over the pool (no gain measured; off) |
 | `TORC_REC_SIGMA` | development | `1`: Qwen4's delta-net state held scaled across a block's tokens (the idea is abliter8's Qwen4Snap35B); faster recurrence, a rounding-level change (checked by KL) |
 | `TORC_HC_NORM` | development | `f32`: a prompt block's mixer norms sum their squares in f32 over 16 lanes instead of f64 in index order (no gain measured; a rounding-level change) |

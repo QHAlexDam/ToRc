@@ -1886,6 +1886,31 @@ fn moe_tokens_inner(
     // valid until the next fetch), and the shared expert goes with the last chunk. Each token's outputs are still added
     // in increasing expert id, then the shared one, so the bits are the same as all at once
     if w.cache.is_some() && gpu.is_none() {
+        // a block longer than 512 tokens goes through in pieces of 256 (TORC_MOE_CACHE_SUB tokens; 0: whole): the
+        // cache path keeps a row per (expert, token) pair, 150 MB a layer at 2048 tokens, and Qwen4 Q4_K_M's experts
+        // cost 3.85 ms a token in 2048-token blocks against 2.97 in 256s. A token's sum is its own, so the bits are the
+        // same. Not on two machines (the worker is sent a block's experts once)
+        static SUB: std::sync::LazyLock<usize> =
+            std::sync::LazyLock::new(|| crate::switches::num("TORC_MOE_CACHE_SUB").unwrap_or(256));
+        if *SUB > 0 && n > 512.max(*SUB) && crate::ep::client().is_none() {
+            let nb = dm / QK;
+            let mut t0 = 0;
+            while t0 < n {
+                let k = (*SUB).min(n - t0);
+                moe_tokens_cached(
+                    w,
+                    ly,
+                    &xn[t0 * dm..(t0 + k) * dm],
+                    xq.sub(t0 * nb..(t0 + k) * nb),
+                    &mut x[t0 * dm..(t0 + k) * dm],
+                    k,
+                    &routes[t0..t0 + k],
+                    &mut prof,
+                )?;
+                t0 += k;
+            }
+            return Ok(());
+        }
         return moe_tokens_cached(w, ly, xn, xq, x, n, &routes, &mut prof);
     }
     moe_tokens_jobs(w, ly, xn, xq, x, n, gpu, &routes, 0, ne, true, &mut prof, side)

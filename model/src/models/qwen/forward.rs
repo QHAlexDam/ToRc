@@ -582,8 +582,21 @@ impl Model {
     }
 
     /// Runs only the MTP block's keys and values for the rows tokens[j] / hid[j] at pos0 + j (mtp::MtpBlock::fill).
+    /// For qwen4exp's block (mtp_hc.rs) there is no keys-only path: the block's whole layer runs over the rows, without
+    /// its head, in blocks of 512 rows so a long prompt's streams are not all held at once.
     pub fn mtp_fill(&mut self, tokens: &[u32], hid: &[f32], pos0: u32) -> Result<()> {
-        let Model { mtp, w, h, eng, .. } = self;
+        let d = self.hidden_width();
+        let Model { mtp, mtp_hc, w, h, eng, .. } = self;
+        if let Some(b) = mtp_hc.as_mut() {
+            if hid.len() != tokens.len() * d {
+                return err("mtp fill: hidden rows do not match the tokens");
+            }
+            for (k, ch) in tokens.chunks(512).enumerate() {
+                let j = k * 512;
+                b.forward(w, h, eng, ch, &hid[j * d..(j + ch.len()) * d], pos0 + j as u32, &mut [])?;
+            }
+            return Ok(());
+        }
         match mtp.as_mut() {
             Some(b) => b.fill(w, h, eng, tokens, hid, pos0),
             None => err("no MTP block in this file"),
@@ -1351,6 +1364,16 @@ impl Model {
             let d = self.hc_width();
             self.hidden.clear();
             self.hidden.extend_from_slice(&self.hcm.as_ref().unwrap().res[..n * d]);
+            // a server's prompt read under log_hidden: these rows go to the log too, so the MTP block can be filled
+            // over the prompt and draft on one machine. Without this only the pipelined path logged them, and a
+            // one-box server announced drafts and never drafted (mtp_fill found an empty log; 14 Dec 2026, box1)
+            if let Some((start, log)) = self.hidden_log.as_mut() {
+                if log.is_empty() || *start as usize + log.len() / d != pos0 as usize {
+                    *start = pos0;
+                    log.clear();
+                }
+                log.extend_from_slice(&self.hidden[..n * d]);
+            }
         }
         self.hc_head(n, logits, all)
     }

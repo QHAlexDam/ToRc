@@ -677,7 +677,7 @@ pub fn rec_token(
 
 /// The time spent in each phase of rec_block, and of rec_token's rec_core (TORC_PROF=1).
 pub static REC_NS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
-pub const REC_PHASES: [&str; 8] = ["qkv+gate+betas", "-", "-", "conv+gdn+norm", "quant", "ssm_out", "add", "-"];
+pub const REC_PHASES: [&str; 8] = ["qkv+gate+betas", "conv", "-", "gdn+norm", "quant", "ssm_out", "add", "-"];
 
 /// The layer for n tokens in order (a prompt block): the products of all n at once, so each weight row is read once
 /// (with the same bits as one at a time), then the steps through the state token by token. xn, xq and x hold n rows
@@ -1073,6 +1073,12 @@ fn rec_core(
         }
     };
     match wo {
+        // with TORC_PROF the two stages run as two sweeps, so the convolution and the steps are timed apart
+        None if prof.on() => {
+            crate::pool::par_for(nkh, &convs);
+            prof.lap(1);
+            crate::pool::par_for(nv * rb, &steps);
+        }
         None => crate::pool::par_stages(&[(nkh, &convs), (nv * rb, &steps)]),
         // ssm_out's row chunks, once every head (and so every block) is done
         Some(m) => crate::pool::par_stages(&[

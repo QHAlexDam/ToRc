@@ -1396,7 +1396,9 @@ pub fn hc_mix(
                 br[k] = to_bf16(xr[k]);
             }
         };
-        if hc <= 8 && nt > 1 {
+        // a short block (a draft check of 2 to 8 tokens) keeps one item per (token, stream) below: with one item per
+        // token it would use only as many threads as it has tokens (measured 3.3 ms a pass against 1.0 for one token)
+        if hc <= 8 && nt >= crate::pool::get().threads.max(2) {
             // a prompt block: one item per token, its streams' sums of squares run side by side. norm_gg's f64 sum is
             // one long chain of dependent adds (about 4 cycles each), so a single stream waits on itself; hc chains at
             // once hide that latency. Each stream's sum is still its own, in index order, so the bits are norm_gg's

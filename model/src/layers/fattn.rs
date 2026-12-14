@@ -77,18 +77,20 @@ impl Extras<'_> {
 
 /// The first stage's results for one call: per (page, token, query head), with pages counted from the call's first
 /// page, the largest score and the weight sum (`stat`, two numbers) and the weighted value sum (`acc`, head_dim
-/// numbers).
+/// numbers). A store for part of a call holds tokens j0..j0 + n and query heads h0..h0 + n_head (run_block's own: 0, 0).
 struct Partials {
     stat: SyncPtr<f32>,
     acc: SyncPtr<f32>,
     n: usize,
     n_head: usize,
     head_dim: usize,
+    j0: usize,
+    h0: usize,
 }
 
 impl Partials {
     fn index(&self, page: usize, j: usize, h: usize) -> usize {
-        (page * self.n + j) * self.n_head + h
+        (page * self.n + (j - self.j0)) * self.n_head + (h - self.h0)
     }
 
     /// The (largest score, weight sum) pair of a slot's page.
@@ -764,6 +766,25 @@ fn gather_block_on() -> bool {
     *ON
 }
 
+/// The gather's list path (Fattn::item, ARM): on unless TORC_QSA_LIST=0, which keeps a call a run of positions.
+#[cfg(target_arch = "aarch64")]
+fn list_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_QSA_LIST", "0"));
+    *ON
+}
+
+/// A selected prompt block an item per (token, KV head) over all its pages (Fattn::run_block_ex, ARM): on unless
+/// TORC_QSA_TOKEN=0.
+#[cfg(target_arch = "aarch64")]
+fn token_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_QSA_TOKEN", "0"));
+    #[cfg(test)]
+    if TEST_DENSE.load(Ordering::Relaxed) {
+        return false;
+    }
+    *ON
+}
+
 /// Tests only: keep prompt blocks on the dense path (the reference the gather is compared with), set while holding
 /// pool::one_caller, which every test that runs attention takes.
 #[cfg(test)]
@@ -960,6 +981,54 @@ impl Fattn {
         let first_page = if self.window > 0 { (pos0 + 1).saturating_sub(self.window) / PAGE } else { 0 };
         let pages = (pos0 + n - 1) / PAGE + 1 - first_page;
         let threads = crate::pool::get().threads.max(1);
+        // ARM, a prompt block whose every token has a selection, on the gather's list path: an item is one (token, KV
+        // head) over all of the token's pages, its partials in the thread's own scratch and combined at once. The
+        // pages go through item() and the rows through combine() as below, in the same order, so the bits are the
+        // same; what goes is the block's partial store (pages x tokens x heads x head_dim numbers, hundreds of MB at a
+        // long context) written to memory and read back. TORC_QSA_TOKEN=0 keeps the two stages
+        #[cfg(target_arch = "aarch64")]
+        if let Some(se) = sel
+            && token_on()
+            && n * nkv >= 4 * threads
+            && !kv.ring
+            && self.window == 0
+            && ex.is_none()
+            && kv.k16.is_empty()
+            && kv.k32.is_empty()
+            && !(fast_on() && fast_fits(kv, hd))
+            && gather_on()
+            && gather_block_on()
+            && list_on()
+            && se.nv[..n].iter().all(|&v| v != u32::MAX)
+        {
+            let op = SyncPtr::new(out);
+            crate::pool::par_for_dynamic(n * nkv, &|it| {
+                let (j, kvh) = (it / nkv, it % nkv);
+                let pj = (pos0 + j) / PAGE + 1;
+                let mut stat = crate::scratch::buf::<f32>("fattn.tstat", pj * group * 2);
+                let mut acc = crate::scratch::buf::<f32>("fattn.tacc", pj * group * hd);
+                let parts = Partials {
+                    stat: SyncPtr::new(&mut stat),
+                    acc: SyncPtr::new(&mut acc),
+                    n: 1,
+                    n_head: group,
+                    head_dim: hd,
+                    j0: j,
+                    h0: kvh * group,
+                };
+                for page in 0..pj {
+                    self.item(kv, q, qd, j, j + 1, pos0, kvh, page, 0, group, &parts, page, sel, ex);
+                }
+                for g in 0..group {
+                    let h = kvh * group + g;
+                    // SAFETY: row (j, h) of out belongs to this item alone
+                    let o = unsafe { op.slice(j * qd + h * hd, hd) };
+                    // SAFETY: the token's pages are all written above, and only this item uses its store
+                    unsafe { self.combine(&parts, pj, j, h, o, ex) };
+                }
+            });
+            return;
+        }
         // shape the first stage: split each group's query heads into subgroups until every thread has two items, then
         // cut the tokens into tiles while there are fewer than four (in a long block a page is seen only by the tokens
         // from its first position on, so whole-block items would be uneven). Subgroups: the least power of two giving
@@ -979,7 +1048,7 @@ impl Fattn {
         let mut stat = crate::scratch::buf::<f32>("fattn.stat", slots * 2);
         let mut acc = crate::scratch::buf::<f32>("fattn.acc", slots * hd);
         let parts =
-            Partials { stat: SyncPtr::new(&mut stat), acc: SyncPtr::new(&mut acc), n, n_head: nh, head_dim: hd };
+            Partials { stat: SyncPtr::new(&mut stat), acc: SyncPtr::new(&mut acc), n, n_head: nh, head_dim: hd, j0: 0, h0: 0 };
         let first = |it: usize| {
             let page = it % pages;
             let rest = it / pages;
@@ -1357,6 +1426,97 @@ impl Fattn {
             // TORC_ATTN_FAST=1 scores here as it does over whole pages, so a token gets the same bits alone or in a
             // block
             let fast = fast_on() && fast_fits(kv, hd);
+            // ARM, the exact scores over an int8 cache with no extras and no window: each token's visible positions of
+            // the page are copied into one list and go through the kernels once (scores, weights, values), not a call
+            // a run. A position's score is its own row's dot, the weights' lanes are the positions' offsets mod 8 added
+            // in position order (a masked position weighs +0, which adds nothing), and the values chain the positions in
+            // position order: the same bits. TORC_QSA_LIST=0 keeps the runs
+            #[cfg(target_arch = "aarch64")]
+            if !fast && ex.is_none() && self.window == 0 && kv.k16.is_empty() && kv.k32.is_empty() && list_on() {
+                let mut at = crate::scratch::buf::<u16>("fattn.gat", PAGE);
+                let mut kc = crate::scratch::buf::<i8>("fattn.gk", PAGE * hd);
+                let mut vc = crate::scratch::buf::<i8>("fattn.gv", PAGE * hd);
+                let mut ksc = crate::scratch::buf::<f32>("fattn.gks", PAGE);
+                let (kb, vb, kss) = (&kv.k, kv.v_bytes(), &kv.k_scale);
+                let vs_page = &kv.v_scales()[base..base + len];
+                for tok in first..j1 {
+                    let (ts0, ts1) = ((tok - first) * heads, (tok - first + 1) * heads);
+                    let Some((from, to)) = seen(tok) else {
+                        for s in ts0..ts1 {
+                            post(s, &mut sc[..PAGE]);
+                        }
+                        continue;
+                    };
+                    let lim = se.nv[tok] as usize * se.kp;
+                    let picked = &se.rows[tok * se.stride..];
+                    let mut cnt = 0;
+                    for i in from..to {
+                        let t = page_lo + i;
+                        if t >= lim || picked[t / se.kp] != 0 {
+                            at[cnt] = i as u16;
+                            cnt += 1;
+                        }
+                    }
+                    if cnt == 0 {
+                        // nothing picked on this page: the empty partial post writes (values left unwritten)
+                        for s in ts0..ts1 {
+                            let (j, g) = slot(s);
+                            let p = stat(j, g);
+                            p[0] = f32::NEG_INFINITY;
+                            p[1] = 0.0;
+                        }
+                        continue;
+                    }
+                    for (c, &i) in at[..cnt].iter().enumerate() {
+                        let r = (base + i as usize) * hd;
+                        kc[c * hd..(c + 1) * hd].copy_from_slice(&kb[r..r + hd]);
+                        vc[c * hd..(c + 1) * hd].copy_from_slice(&vb[r..r + hd]);
+                        ksc[c] = kss[base + i as usize];
+                    }
+                    let mut s0 = ts0;
+                    while s0 < ts1 {
+                        let step = batch(ts1 - s0);
+                        macro_rules! list {
+                            ($ns:literal) => {{
+                                neon::scores_list::<$ns>(
+                                    &kc,
+                                    &ksc,
+                                    cnt,
+                                    hd,
+                                    self.scale,
+                                    std::array::from_fn(|k| qrow(s0 + k)),
+                                    &mut sc,
+                                );
+                                for k in 0..$ns {
+                                    let (j, g) = slot(s0 + k);
+                                    let (m, l) = neon::weights_list(&mut sc[k * PAGE..(k + 1) * PAGE], &at[..cnt], vs_page);
+                                    let p = stat(j, g);
+                                    p[0] = m;
+                                    p[1] = l;
+                                }
+                                neon::values_list::<$ns>(
+                                    &vc,
+                                    cnt,
+                                    hd,
+                                    &sc,
+                                    std::array::from_fn(|k| {
+                                        let (j, g) = slot(s0 + k);
+                                        acc(j, g)
+                                    }),
+                                );
+                            }};
+                        }
+                        match step {
+                            8 => list!(8),
+                            4 => list!(4),
+                            2 => list!(2),
+                            _ => list!(1),
+                        }
+                        s0 += step;
+                    }
+                }
+                return;
+            }
             let mut runs: Vec<(usize, usize)> = Vec::new();
             for tok in first..j1 {
                 // this token's slots: slots go token by token, each token's heads together
@@ -2151,6 +2311,70 @@ mod neon {
                 i += 8;
             }
         }
+    }
+
+    /// scores_rows over a list of cnt int8 rows (a token's picked positions of a page, copied in position order) with
+    /// their scales ks: slot s's score of list entry c at sc[s PAGE + c], each the bits scores gives that position.
+    #[inline(always)]
+    pub(super) fn scores_list<const NS: usize>(
+        k: &[i8],
+        ks: &[f32],
+        cnt: usize,
+        hd: usize,
+        scale: f32,
+        qs: [&[f32]; NS],
+        sc: &mut [f32],
+    ) {
+        assert!(cnt <= PAGE && k.len() >= cnt * hd && ks.len() >= cnt && sc.len() >= (NS - 1) * PAGE + cnt);
+        assert!(qs.iter().all(|q| q.len() >= hd));
+        // SAFETY: cnt rows of hd numbers, the queries and the scores' rows are in bounds (checked)
+        unsafe { scores_rows::<NS, i8>(k.as_ptr(), ks, cnt, hd, scale, qs.map(|q| q.as_ptr()), sc.as_mut_ptr()) }
+    }
+
+    /// weights over a list: row[..cnt] holds the scores of the page offsets at[..cnt] (increasing). The largest score,
+    /// the weight sum and, in place, each weight times its value scale vs[at[c]] are the bits weights gives those
+    /// positions over the whole page row with the rest masked to -inf: the largest is the same number (the masked ones
+    /// are below it), a masked position's weight is +0 and adds nothing to its lane, and lane at[c] mod 8 adds its
+    /// positions in increasing order, as the eight-lane loop does. The row has room for cnt rounded up to 4.
+    #[inline(always)]
+    pub(super) fn weights_list(row: &mut [f32], at: &[u16], vs: &[f32]) -> (f32, f32) {
+        let cnt = at.len();
+        assert!(row.len() >= cnt.div_ceil(4) * 4 && at.iter().all(|&i| (i as usize) < vs.len()));
+        let mut m = f32::NEG_INFINITY;
+        for &v in &row[..cnt] {
+            if v > m {
+                m = v;
+            }
+        }
+        let mut lanes = [0.0f32; 8];
+        let p = row.as_mut_ptr();
+        // SAFETY: row holds cnt rounded up to 4 numbers (checked); the lanes past cnt are computed and dropped
+        unsafe {
+            let (top, floor) = (vdupq_n_f32(m), vdupq_n_f32(crate::act::EXP_MIN));
+            let mut wa = [0.0f32; 4];
+            let mut c = 0;
+            while c < cnt {
+                vst1q_f32(wa.as_mut_ptr(), soft4(vld1q_f32(p.add(c)), top, floor));
+                for (k, &w) in wa.iter().enumerate().take(cnt - c) {
+                    let i = at[c + k] as usize;
+                    lanes[i & 7] += w;
+                    *p.add(c + k) = w * vs[i];
+                }
+                c += 4;
+            }
+            (m, fold(vld1q_f32(lanes.as_ptr()), vld1q_f32(lanes.as_ptr().add(4))))
+        }
+    }
+
+    /// values_rows over a list of cnt int8 rows with the weights w[s PAGE + c] (weights_list's): each output written
+    /// from 0, the list's positions chained in its order (position order), so the bits of the runs through
+    /// values_from.
+    #[inline(always)]
+    pub(super) fn values_list<const NS: usize>(v: &[i8], cnt: usize, hd: usize, w: &[f32], out: [&mut [f32]; NS]) {
+        assert!(cnt <= PAGE && v.len() >= cnt * hd && w.len() >= (NS - 1) * PAGE + cnt);
+        assert!(out.iter().all(|o| o.len() >= hd));
+        // SAFETY: cnt rows of hd numbers, the weights and the output rows are in bounds (checked)
+        unsafe { values_rows_from::<NS, i8, false>(v.as_ptr(), cnt, hd, w.as_ptr(), out.map(|o| o.as_mut_ptr())) }
     }
 
     /// values over positions base..base + nt with each output's chain carried on from what it holds (values_rows_from):
@@ -3831,7 +4055,7 @@ mod tests {
             let group = nh / nkv;
             let (mut stat, mut acc) = (vec![0.0f32; span * n * nh * 2], vec![0.0f32; span * n * nh * hd]);
             let parts =
-                Partials { stat: SyncPtr::new(&mut stat), acc: SyncPtr::new(&mut acc), n, n_head: nh, head_dim: hd };
+                Partials { stat: SyncPtr::new(&mut stat), acc: SyncPtr::new(&mut acc), n, n_head: nh, head_dim: hd, j0: 0, h0: 0 };
             let qf = &q[..n * qd];
             let reps = 10;
             let t = std::time::Instant::now();

@@ -13,8 +13,8 @@ use super::ggml::{self, Alloc, Buffer, Ctx, Ggml, T};
 use std::sync::mpsc;
 
 /// Types a newer Hexagon runtime takes as they are (llama.cpp's backend at 56354d, GenieX v0.13.0): Q4_1, Q5_0, Q5_1,
-/// Q2_K..Q5_K, IQ2_XXS, IQ4_NL, BF16, MXFP4. The caller only hands them over with TORC_NPU_NATIVE=1 (model/tiers/npu.rs);
-/// an older runtime refuses them at the upload and they stay on the CPU.
+/// Q2_K..Q5_K, IQ2_XXS, IQ4_NL, BF16, MXFP4. The caller only hands them over with TORC_NPU_NATIVE=1
+/// (model/tiers/npu.rs); an older runtime refuses them at the upload and they stay on the CPU.
 pub const NATIVE_EXT: [i32; 11] = [3, 6, 7, 10, 11, 12, 13, 16, 20, 30, 39];
 use std::time::Instant;
 

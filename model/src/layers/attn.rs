@@ -1048,6 +1048,28 @@ impl AttnLayer {
     }
 }
 
+/// TORC_QSA_IX=i8: the indexer scores in int8 (attn.rs qsa_prepare_in); unset or anything else, the f32 path.
+fn ix_i8() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::is("TORC_QSA_IX", "i8"));
+    *ON
+}
+
+/// x as int8 with one scale (amax / 127, rounded to even), into q; returns the scale (0 for an all-zero row).
+fn i8_row(x: &[f32], q: &mut [i8]) -> f32 {
+    let amax = x.iter().fold(0f32, |a, &v| a.max(v.abs()));
+    let d = amax / 127.0;
+    let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+    for (o, &v) in q.iter_mut().zip(x) {
+        *o = (v * id).round_ties_even() as i8;
+    }
+    d
+}
+
+/// The int8 dot product in i32 (a plain loop, left for the compiler to vectorise).
+fn i8_dot(a: &[i8], b: &[i8]) -> i32 {
+    a.iter().zip(b).map(|(&x, &y)| x as i32 * y as i32).sum()
+}
+
 /// The higher score first, then the earlier pool.
 fn ix_before(s: &[f32], x: u32, y: u32) -> bool {
     s[x as usize] > s[y as usize] || (s[x as usize] == s[y as usize] && x < y)
@@ -1178,26 +1200,63 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
     const QSA_CHUNK: usize = 256;
     let chunks = (p0 + n) / kp / QSA_CHUNK + 1;
     let scp = SyncPtr::new(&mut kv.ix_sc);
-    crate::pool::par_for(n * chunks, &|it| {
-        let (j, ch) = (it / chunks, it % chunks);
-        let nv = (p0 + j + 1) / kp;
-        if nv <= top || ch * QSA_CHUNK >= nv {
-            return;
+    // TORC_QSA_IX=i8 (a switch, off by default, his 14 Dec ruling): the scores from int8 copies of the queries (per
+    // token and head) and the pooled keys (per pool), each with its own scale, summed in i32. Not the same bits as the
+    // f32 path, so a pick can flip at a near tie: checked by KL against the default, never on by default
+    if ix_i8() {
+        let npk = nv_max;
+        let mut kq = vec![0i8; npk * dim];
+        let mut ks = vec![0.0f32; npk];
+        for p in 0..npk {
+            ks[p] = i8_row(&pk[p * dim..(p + 1) * dim], &mut kq[p * dim..(p + 1) * dim]);
         }
-        let (a, b) = (ch * QSA_CHUNK, (ch * QSA_CHUNK + QSA_CHUNK).min(nv));
-        let q = &qv[j * nh * dim..(j + 1) * nh * dim];
-        // SAFETY: item (j, ch) owns pools a..b of token j's score row
-        let s = unsafe { scp.slice(j * npool + a, b - a) };
-        for (p, sc) in (a..b).zip(s.iter_mut()) {
-            let k = &pk[p * dim..(p + 1) * dim];
-            let mut sum = 0.0f32;
-            for hh in 0..nh {
-                let d = kops::dot_f32(&q[hh * dim..(hh + 1) * dim], k);
-                sum += wsc * if d > 0.0 { d } else { 0.0 };
+        let mut qq = vec![0i8; n * nh * dim];
+        let mut qs = vec![0.0f32; n * nh];
+        for r in 0..n * nh {
+            qs[r] = i8_row(&qv[r * dim..(r + 1) * dim], &mut qq[r * dim..(r + 1) * dim]);
+        }
+        crate::pool::par_for(n * chunks, &|it| {
+            let (j, ch) = (it / chunks, it % chunks);
+            let nv = (p0 + j + 1) / kp;
+            if nv <= top || ch * QSA_CHUNK >= nv {
+                return;
             }
-            *sc = sum;
-        }
-    });
+            let (a, b) = (ch * QSA_CHUNK, (ch * QSA_CHUNK + QSA_CHUNK).min(nv));
+            // SAFETY: item (j, ch) owns pools a..b of token j's score row
+            let s = unsafe { scp.slice(j * npool + a, b - a) };
+            for (p, sc) in (a..b).zip(s.iter_mut()) {
+                let k = &kq[p * dim..(p + 1) * dim];
+                let mut sum = 0.0f32;
+                for hh in 0..nh {
+                    let r = j * nh + hh;
+                    let d = i8_dot(&qq[r * dim..(r + 1) * dim], k) as f32 * qs[r] * ks[p];
+                    sum += wsc * if d > 0.0 { d } else { 0.0 };
+                }
+                *sc = sum;
+            }
+        });
+    } else {
+        crate::pool::par_for(n * chunks, &|it| {
+            let (j, ch) = (it / chunks, it % chunks);
+            let nv = (p0 + j + 1) / kp;
+            if nv <= top || ch * QSA_CHUNK >= nv {
+                return;
+            }
+            let (a, b) = (ch * QSA_CHUNK, (ch * QSA_CHUNK + QSA_CHUNK).min(nv));
+            let q = &qv[j * nh * dim..(j + 1) * nh * dim];
+            // SAFETY: item (j, ch) owns pools a..b of token j's score row
+            let s = unsafe { scp.slice(j * npool + a, b - a) };
+            for (p, sc) in (a..b).zip(s.iter_mut()) {
+                let k = &pk[p * dim..(p + 1) * dim];
+                let mut sum = 0.0f32;
+                for hh in 0..nh {
+                    let d = kops::dot_f32(&q[hh * dim..(hh + 1) * dim], k);
+                    sum += wsc * if d > 0.0 { d } else { 0.0 };
+                }
+                *sc = sum;
+            }
+        });
+    }
     let (sp, np) = (SyncPtr::new(&mut kv.sel), SyncPtr::new(&mut kv.nv));
     let sc = &kv.ix_sc;
     crate::pool::par_for(n, &|j| {

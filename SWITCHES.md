@@ -140,7 +140,7 @@ The switches are read once, when the program starts, so changing one means start
 
 | Switch | Kind | What it does |
 |---|---|---|
-| `TORC_MTP`, `TORC_MTP_FILE`, `TORC_MTP_HEAD`, `TORC_MTP_FILL_FULL` | setting: `TORC_MTP`, `TORC_MTP_FILE`; the rest development | the most MTP drafts a pass (default 8, at most 16, `0` off); a separate MTP block file; draft head; full-block fill |
+| `TORC_MTP`, `TORC_MTP_FILE`, `TORC_MTP_HEAD`, `TORC_MTP_FILL_FULL` | setting: `TORC_MTP`, `TORC_MTP_FILE`; the rest development | the most MTP drafts a pass (default 8, at most 16, `0` off); a separate MTP block file, or `self` for the block a Qwen4 (qwen4exp) file carries itself; draft head; full-block fill |
 | `TORC_DRAFT`, `TORC_DRAFT_N`, `TORC_DRAFT_P`, `TORC_DRAFT_HEAD`, `TORC_DRAFTS` | setting: `TORC_DRAFT`; the rest development | Gemma's drafter (the path to its assistant model); drafts per pass; fixed threshold; its head; a file for the planner's calibration (torc-run only) |
 | `TORC_STATUS` | setting | `1`: the server's own status page, at `/` on the server's port, and the numbers it draws at `/torc/status`: the model, how far the prompt being read has got, and the replies that went through it. This machine only, unless `TORC_STATUS_NET=1`. From this machine it answers only to localhost or a loopback address, so a reverse proxy on the same machine is refused |
 | `TORC_STATUS_PORT` | setting | the status page on a port of its own, and not on the API's: on every network with `TORC_STATUS_NET=1`, this machine only otherwise, whatever `TORC_HOST` says. So the page can be open to the network while the API isn't |

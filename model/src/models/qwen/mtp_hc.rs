@@ -1,7 +1,8 @@
 //! mtp_hc.rs - qwen4exp's multi-token-prediction block (Flash Next).
 //!
 //! The block is a full hc layer, `blk.<n_layer>.*` (its two mixers, attention with the QSA indexer, and a MoE with its
-//! own experts), plus `nextn.{eh_proj, enorm, hnorm, hc_head_*}`, in its own file (TORC_MTP_FILE).
+//! own experts), plus `nextn.{eh_proj, enorm, hnorm, hc_head_*}`, in its own file (TORC_MTP_FILE) or in the model's
+//! (TORC_MTP_FILE=self).
 //!
 //! Each row joins a token's embedding with one of the main model's streams before its final mixer: for token j and
 //! stream s, `[norm(embed(t_j), enorm); norm(hid[j][s], hnorm[s])]` goes through eh_proj back to d_model, giving the
@@ -57,6 +58,10 @@ impl MtpHc {
     /// experts and d_model, and eh_proj of 2 d_model x d_model).
     pub fn load(w: &Weights, h: &Hparams, n_ctx: usize) -> Result<Option<MtpHc>> {
         let Some(path) = crate::switches::get("TORC_MTP_FILE") else { return Ok(None) };
+        // TORC_MTP_FILE=self: the block the model's own file carries (a GSQ-RCO Qwen4 file has blk.<n_layer>.* with its
+        // nextn head, made for that file's weights), mapped a second time so that it runs as a separate file's does
+        let own_block = path == "self";
+        let path = if own_block { w.path().to_string() } else { path };
         // mapped whole, and never given an expert cache of its own (TORC_CACHE_MB is the main model's)
         let wm = Weights::load_with(&path, false)?;
         let l = h.n_layer;
@@ -73,7 +78,8 @@ impl MtpHc {
             .file
             .blocks
             .iter()
-            .find(|b| b.kind == BlockKind::Moe && b.experts.is_some())
+            // a separate file's block is its layer 0; the model's own is its layer l
+            .find(|b| b.kind == BlockKind::Moe && b.experts.is_some() && (!own_block || b.layer == l))
             .and_then(|b| b.experts)
             .ok_or_else(|| format::Error(format!("{path}: no routed experts")))?;
         let mut moe = MoeLayer::load(&wm, l, group)?;

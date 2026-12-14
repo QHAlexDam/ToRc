@@ -362,6 +362,11 @@ struct Warm {
 }
 
 impl Weights {
+    /// The path the file was loaded from.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     pub fn load(path: &str) -> Result<Weights> {
         Weights::load_with(path, true)
     }

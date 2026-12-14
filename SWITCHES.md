@@ -120,6 +120,7 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_NPU_ASYNC`, `TORC_NPU_GUIDED`, `TORC_NPU_WARM`, `TORC_NPU_Q8`, `TORC_NPU_HEAD`, `TORC_NPU_HELPER_PRIO` | development | scheduling and form of the NPU work |
 | `TORC_NPU_SHARED` | development | `0` keeps the shared expert on the CPU |
 | `TORC_NPU_MIXG` | development | `0`: a Qwen4 mixer's products as two NPU calls with copies in and out, instead of one graph whose input and outputs the CPU writes and reads in place |
+| `TORC_NPU_INJ` | development | `0`: a Qwen4 mixer's inject product stays on the CPU, on the quantised streams, while down and up go to the NPU (the path before the inject rode the down product's graph; it also turns the one-graph mixer off) |
 | `TORC_NPU_ROUTER` | setting | whether the NPU tier holds the routers and gives a prompt block's router logits: on by default for Qwen4 (qwen4exp), where it read a 13K prompt 5.7% faster (the routing can differ from the CPU path's at near ties); `0` keeps them on the CPU, `1` turns it on for the other models too (not measured there) |
 | `TORC_NPU_NATIVE` | development | `1`: with an NPU runtime that takes them (GenieX v0.13.0), dense weights in Q4_K, Q5_K and BF16 go up as they are instead of as Q8_0 copies (exact, and smaller) |
 

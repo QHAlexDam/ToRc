@@ -1406,7 +1406,9 @@ pub fn hc_mix(
         _ => None,
     };
     let inj_at = mx.inj.as_ref().filter(|i| i.is_q()).map(|i| at(i));
-    let npu_all = qpath && !mix_exact() && {
+    // TORC_NPU_INJ=0: the inject stays on the CPU, on the quantised streams (the path before 14 Dec 2026)
+    static NPU_INJ: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_NPU_INJ", "0"));
+    let npu_all = *NPU_INJ && qpath && !mix_exact() && {
         let mut ps = vec![at(&mx.down), at(&mx.up)];
         ps.extend(inj_at);
         ps.iter().all(Option::is_some) && crate::npu::takes(&ps.into_iter().flatten().collect::<Vec<_>>(), nt)

@@ -47,7 +47,7 @@ mod imp {
     /// moe::npu_router; elsewhere the routing stays exactly the CPU path's). (gemma4: its dense branch, ffn_gate /
     /// ffn_up / ffn_down, applied one product at a time, with GELU on the CPU). qwen4exp's hyper-connection mixers: each mixer's down and up products (hc.rs
     /// hc_mix asks for them on a prompt block; the tiny inject stays on the CPU)
-    const DENSE: [&str; 19] = [
+    const DENSE: [&str; 21] = [
         // qwen4exp's n-gram layer projections (hc.rs Ngram::apply; one layer has them)
         "ple_key.weight",
         "ple_value.weight",
@@ -55,6 +55,9 @@ mod imp {
         "hc_attn_up.weight",
         "hc_ffn_down.weight",
         "hc_ffn_up.weight",
+        // their injects: 4 rows on the down product's input, in its graph (hc.rs hc_mix)
+        "hc_attn_inject.weight",
+        "hc_ffn_inject.weight",
         "attn_qkv.weight",
         "attn_gate.weight",
         "ssm_out.weight",
@@ -579,6 +582,12 @@ mod imp {
         unsafe { t.npu.run(&g) }
     }
 
+    pub fn takes(at: &[usize], n: usize) -> bool {
+        let Some(t) = TIER.get() else { return false };
+        let t = t.lock().unwrap();
+        n >= t.min_tokens && at.iter().all(|p| t.ids.contains_key(p))
+    }
+
     pub fn stats() -> Option<(f64, u64)> {
         TIER.get().map(|t| t.lock().unwrap().npu.stats())
     }
@@ -684,6 +693,9 @@ mod imp {
     pub fn apply(_: &mut [(Mat, &mut [f32])], _: &[f32], _: usize) -> bool {
         false
     }
+    pub fn takes(_: &[usize], _: usize) -> bool {
+        false
+    }
     pub fn stats() -> Option<(f64, u64)> {
         None
     }
@@ -727,6 +739,12 @@ pub fn load(w: &crate::weights::Weights, n_layer: u32, groups: &[u32]) {
 /// nothing, otherwise, and the caller then runs its CPU path.
 pub fn apply(jobs: &mut [(Mat, &mut [f32])], x: &[f32], n: usize) -> bool {
     imp::apply(jobs, x, n)
+}
+
+/// Whether apply would take a block of n tokens for the matrices mapped at these addresses: the tier is up, n is at
+/// least its min_tokens and each was uploaded.
+pub fn takes(at: &[usize], n: usize) -> bool {
+    imp::takes(at, n)
 }
 
 /// The NPU ids of an expert held as resident tensors (the shared expert), for a block of n tokens; None unless the tier

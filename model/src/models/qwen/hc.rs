@@ -1373,7 +1373,21 @@ pub fn hc_mix(
     // two sweeps
     static FUSEQ: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_HC_FUSEQ", "0"));
     let qpath = mx.down.is_q() && mx.up.is_q();
-    let fuseq = *FUSEQ && qpath && !mix_exact();
+    // TORC_NPU: whether the NPU takes this block's products (down, up and a quantised inject, uploaded with the dense
+    // set, tiers/npu.rs). The streams are then not quantised on the CPU at all: the inject's 4 rows ride the down
+    // product's graph, on the same f32 input
+    let npu_all = qpath && !mix_exact() && {
+        let at = |m: &MixW| match m {
+            MixW::Q { name, .. } => w.need(name).ok().map(|t| t.data.as_ptr() as usize),
+            _ => None,
+        };
+        let mut ps = vec![at(&mx.down), at(&mx.up)];
+        if let Some(inj) = mx.inj.as_ref().filter(|i| i.is_q()) {
+            ps.push(at(inj));
+        }
+        ps.iter().all(Option::is_some) && crate::npu::takes(&ps.into_iter().flatten().collect::<Vec<_>>(), nt)
+    };
+    let fuseq = *FUSEQ && qpath && !mix_exact() && !npu_all;
     let mut xq_fused = fuseq.then(|| crate::scratch::buf::<kernels::mix::BlockX>("hc.mixq", nt * (d / 32)));
     // each stream normed with its weights (xn), and also at bf16 (b): one item per (token, stream)
     {
@@ -1477,11 +1491,30 @@ pub fn hc_mix(
         } else {
             let (nbd, nbr) = (d / 32, rank / 32);
             // TORC_NPU: a prompt block's down product on the NPU (the mixers go up at load with the dense set, see
-            // tiers/npu.rs), from the normed streams in f32; the CPU still quantises them for the inject below
-            let npu_down = npu_mix(w, &mx.down, &bufs.xn[t0 * d..n * d], &mut bufs.lo[t0 * rank..n * rank], nt);
+            // tiers/npu.rs), from the normed streams in f32, and a quantised inject with it in the same graph
+            let inj_q = mx.inj.as_ref().filter(|i| i.is_q());
+            let (npu_down, npu_inj) = match (npu_all, inj_q) {
+                (true, Some(MixW::Q { name: dn, .. })) => {
+                    let MixW::Q { name, .. } = &mx.down else { unreachable!("npu_all: a quantised down") };
+                    match (w.need(name), w.need(dn)) {
+                        (Ok(td), Ok(ti)) => {
+                            let (lo, ij) = (&mut bufs.lo[t0 * rank..n * rank], &mut bufs.inj[t0 * hc..n * hc]);
+                            let mut jobs = [(crate::moe::Mat::of(&td), lo), (crate::moe::Mat::of(&ti), ij)];
+                            let ok = crate::npu::apply(&mut jobs, &bufs.xn[t0 * d..n * d], nt);
+                            (ok, ok)
+                        }
+                        _ => (false, false),
+                    }
+                }
+                _ => (npu_mix(w, &mx.down, &bufs.xn[t0 * d..n * d], &mut bufs.lo[t0 * rank..n * rank], nt), false),
+            };
+            // the CPU's quantised streams: for a down product or an inject the NPU did not take
+            let need_xq = !npu_down || (inj_q.is_some() && !npu_inj);
             let fused = xq_fused.is_some();
-            let mut xq = xq_fused.take().unwrap_or_else(|| crate::scratch::buf::<BlockX>("hc.mixq", nt * nbd));
-            if !fused {
+            let mut xq = xq_fused
+                .take()
+                .unwrap_or_else(|| crate::scratch::buf::<BlockX>("hc.mixq", if need_xq { nt * nbd } else { 0 }));
+            if need_xq && !fused {
                 let qp = SyncPtr::new(&mut xq);
                 let sb = dm / 32;
                 // one item per (token, stream), a decode token's included
@@ -1510,6 +1543,7 @@ pub fn hc_mix(
             }
             prof.lap(3);
             match &mx.inj {
+                Some(_) if npu_inj => {}
                 Some(inj) if inj.is_q() => q_mm(w, inj, &xq, &mut bufs.inj[t0 * hc..n * hc], nt),
                 // an F32 inject (UD-Q4_K_XL): its 4 rows run at bf16 on the normed streams
                 Some(inj) => {

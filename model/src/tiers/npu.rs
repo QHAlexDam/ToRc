@@ -73,6 +73,104 @@ mod imp {
         *ON && kernels::npu::NATIVE_EXT.contains(&(ty as i32))
     }
 
+    /// TORC_NPU_EXACT (default on; 0 turns it off): IQ3_XXS and IQ3_S experts go to the NPU as exact Q6_K copies
+    /// ([`iq3_to_q6k`]) instead of lossy Q8_0 ones.
+    fn exact_on() -> bool {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| crate::switches::get("TORC_NPU_EXACT").is_none_or(|v| v != "0"));
+        *ON
+    }
+
+    /// The type a matrix goes to the NPU in: its own when the NPU takes it (Q4_0, Q8_0, Q6_K, or TORC_NPU_NATIVE's)
+    /// and no copy is forced, Q6_K for an IQ3 matrix that converts exactly, else Q8_0.
+    fn up_ty(m: &Mat, copy: bool) -> u32 {
+        if (matches!(m.ty, 2 | 8 | 14) || native_ext(m.ty)) && !copy {
+            m.ty
+        } else if exact_on() && !copy && matches!(m.ty, 18 | 21) && m.cols.is_multiple_of(256) {
+            14
+        } else {
+            8
+        }
+    }
+
+    /// The bytes a matrix takes on the NPU in type ty.
+    fn up_bytes(m: &Mat, ty: u32) -> usize {
+        kernels::dequant::block_geometry(ty).map_or(m.data.len(), |(bs, qk)| m.rows * m.cols / qk * bs)
+    }
+
+    /// IQ3_XXS (18) or IQ3_S (21) rows as Q6_K, exactly. An IQ3_S weight is d (1 + 2s) k, with k an odd level up to 15
+    /// and s the 4-bit scale of its 32; an IQ3_XXS weight is d (0.5 + s) 0.5 g, with g one of 4, 12, .., 52, 62, so
+    /// (d / 2) (1 + 2s) (g / 2) with g / 2 at most 31. Q6_K holds d' sc q with q in -32..31 and an int8 scale per 16:
+    /// d' = d (IQ3_S) or d / 2 (IQ3_XXS), sc = 1 + 2s, q = k or g / 2. Every product is exact in f32 both ways, so each
+    /// value is checked to be equal to the IQ3 dequantiser's; None (the caller then makes a Q8_0 copy) if one is not.
+    /// 0.82 bytes a weight against Q8_0's 1.06, and no rounding. (The idea of a smaller exact copy of IQ3_S experts is
+    /// abliter8's Qwen4Snap35B, IP-549, which sends them as Q4_K; MIT.)
+    fn iq3_to_q6k(m: &Mat) -> Option<Vec<u8>> {
+        let bs = match m.ty {
+            18 => 98,
+            21 => 110,
+            _ => return None,
+        };
+        let nb = m.cols / 256;
+        if !m.cols.is_multiple_of(256) || m.data.len() != m.rows * nb * bs {
+            return None;
+        }
+        let mut out = vec![0u8; m.rows * nb * 210];
+        let mut f = [0f32; 256];
+        let mut q = [0u8; 256];
+        for (b, o) in m.data.chunks_exact(bs).zip(out.chunks_exact_mut(210)) {
+            kernels::ops::dequantize(m.ty, b, &mut f);
+            let dh = u16::from_le_bytes([b[0], b[1]]);
+            // d' as fp16: d itself, or d / 2 by one less in the exponent (a d too small for that has no exact half)
+            let dh6 = if m.ty == 21 {
+                dh
+            } else if (dh >> 10) & 31 > 1 && (dh >> 10) & 31 < 31 {
+                dh - (1 << 10)
+            } else if dh & 0x7fff == 0 {
+                dh
+            } else {
+                return None;
+            };
+            let d6 = kernels::f16_to_f32(dh6);
+            let mut sc = [0i32; 8];
+            for (g, s) in sc.iter_mut().enumerate() {
+                let s4 = if m.ty == 18 {
+                    u32::from_le_bytes(b[66 + 4 * g..70 + 4 * g].try_into().unwrap()) >> 28
+                } else {
+                    ((b[106 + g / 2] >> (4 * (g % 2))) & 15) as u32
+                };
+                *s = 1 + 2 * s4 as i32;
+            }
+            for i in 0..256 {
+                let s = d6 * sc[i / 32] as f32;
+                let v = if s == 0.0 { 0.0 } else { (f[i] / s).round() };
+                if !(-32.0..=31.0).contains(&v) || s * v != f[i] {
+                    return None;
+                }
+                q[i] = (v as i32 + 32) as u8;
+            }
+            // ggml's block_q6_K: ql[128], qh[64], scales[16] (one per 16 weights), d; per half of 128 weights,
+            // weight l, l + 32, l + 64 and l + 96 share ql[l] / ql[l + 32] (low nibbles) and qh[l] (high bits)
+            let (ql, rest) = o.split_at_mut(128);
+            let (qh, rest) = rest.split_at_mut(64);
+            let (scales, dd) = rest.split_at_mut(16);
+            for h in 0..2 {
+                let y = &q[128 * h..128 * h + 128];
+                for l in 0..32 {
+                    let (a, b2, c, e) = (y[l], y[l + 32], y[l + 64], y[l + 96]);
+                    ql[64 * h + l] = (a & 15) | (c & 15) << 4;
+                    ql[64 * h + l + 32] = (b2 & 15) | (e & 15) << 4;
+                    qh[32 * h + l] = (a >> 4) | (b2 >> 4) << 2 | (c >> 4) << 4 | (e >> 4) << 6;
+                }
+            }
+            for (j, s) in scales.iter_mut().enumerate() {
+                *s = sc[j / 2] as i8 as u8;
+            }
+            dd.copy_from_slice(&dh6.to_le_bytes());
+        }
+        Some(out)
+    }
+
     /// A matrix's rows as Q8_0: dequantised, then per 32 weights d = amax / 127 (as fp16) and q = round-to-even(v / d).
     /// This is lossy, so it is only for a type the NPU does not take (the 35B's Q4_1 downs); IQ4_NL (Flash Next's
     /// experts) converts exactly instead.
@@ -145,9 +243,58 @@ mod imp {
         crate::pipe::own_layers(n_layer as usize).map_or(0..n_layer, |(a, b)| a as u32..b as u32)
     }
 
-    /// Builds the tier: the dense products and, with k > 0, the k most used experts of each layer (by the profile).
+    /// The hot experts of each layer (pick[l]) from the profile: the k most used of each layer, or, with a budget in
+    /// MiB (TORC_NPU_HOT_MB), the most used per MiB of NPU memory across all layers, at most 64 a layer (one graph's
+    /// worth), until the budget is spent. The budget form is abliter8's Qwen4Snap35B (IP540_HOT_MB, MIT): a layer whose
+    /// experts are used more gets more of them. Only this machine's layers on a pipeline.
+    fn choose(w: &Weights, n_layer: u32, groups: &[u32], k: usize, profile: &[u32], mb: usize) -> Vec<Vec<usize>> {
+        let own = own_layers(n_layer);
+        let mut pick: Vec<Vec<usize>> = vec![Vec::new(); groups.len()];
+        if profile.is_empty() || k == 0 && mb == 0 {
+            return pick;
+        }
+        // a profile row is as wide as the widest layer: a model whose first layers are dense (one expert) has the
+        // same row width in those layers as in the rest
+        let width = profile.len() / groups.len().max(1);
+        let layers = || groups.iter().enumerate().filter(|&(l, _)| own.contains(&(l as u32)));
+        if mb == 0 {
+            for (l, &g) in layers() {
+                let ne = w.layer_experts(g).n_expert as usize;
+                let c = &profile[l * width..l * width + ne];
+                let mut ord: Vec<usize> = (0..ne).collect();
+                ord.sort_by_key(|&e| std::cmp::Reverse(c[e]));
+                pick[l] = ord.into_iter().take(k).filter(|&e| c[e] > 0).collect();
+            }
+            return pick;
+        }
+        // (uses per byte, layer, expert, bytes); an expert's bytes are its layer's (one type per stack)
+        let mut cand: Vec<(f64, usize, usize, usize)> = Vec::new();
+        for (l, &g) in layers() {
+            let ne = w.layer_experts(g).n_expert as usize;
+            let Ok((slot, lay)) = w.expert(g, 0) else { continue };
+            let [gm, um, dm] = crate::moe::mats_of(slot, lay);
+            let bytes: usize = [&gm, &um, &dm].iter().map(|m| up_bytes(m, up_ty(m, false))).sum();
+            for e in 0..ne {
+                let c = profile[l * width + e];
+                if c > 0 && bytes > 0 {
+                    cand.push((c as f64 / bytes as f64, l, e, bytes));
+                }
+            }
+        }
+        cand.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut used = 0usize;
+        for (_, l, e, bytes) in cand {
+            if pick[l].len() < 64 && used + bytes <= mb << 20 {
+                pick[l].push(e);
+                used += bytes;
+            }
+        }
+        pick
+    }
+
+    /// Builds the tier: the dense products and each layer's hot experts pick[l] (choose).
     /// On a pipeline only this machine's layers go up: the others' are never run here.
-    fn build(w: &Weights, n_layer: u32, groups: &[u32], k: usize, profile: &[u32]) -> Result<Tier, String> {
+    fn build(w: &Weights, n_layer: u32, groups: &[u32], pick: &[Vec<usize>]) -> Result<Tier, String> {
         let mut npu = match Npu::create() {
             Ok(Some(p)) => p,
             Ok(None) => return Err(String::new()),
@@ -187,15 +334,8 @@ mod imp {
         let mut hot: Vec<Vec<(usize, [i32; 3])>> = vec![Vec::new(); groups.len()];
         // an expert's input width and output rows (the same for every routed expert)
         let mut dims = (0, 0);
-        // a profile row is as wide as the widest layer: a model whose first layers are dense (one expert) has the
-        // same row width in those layers as in the rest
-        let width = profile.len() / groups.len().max(1);
-        for (l, &g) in groups.iter().enumerate().filter(|&(l, _)| k > 0 && own.contains(&(l as u32))) {
-            let ne = w.layer_experts(g).n_expert as usize;
-            let c = &profile[l * width..l * width + ne];
-            let mut ord: Vec<usize> = (0..ne).collect();
-            ord.sort_by_key(|&e| std::cmp::Reverse(c[e]));
-            for &e in ord.iter().take(k).filter(|&&e| c[e] > 0) {
+        for (l, &g) in groups.iter().enumerate().filter(|&(l, _)| own.contains(&(l as u32))) {
+            for &e in pick.get(l).map_or(&[][..], |p| &p[..]) {
                 let (slot, lay) = w.expert(g, e as u32).map_err(|e| e.to_string())?;
                 let [gm, um, mut dm] = crate::moe::mats_of(slot, lay);
                 dims = (gm.cols, dm.rows);
@@ -213,13 +353,18 @@ mod imp {
                 }
                 // any of the three in a type the NPU cannot take goes up as a Q8_0 copy (the NPU refuses raw IQ4_NL;
                 // IQ4_NL to Q8_0 is exact, with the same scale and each code an int8)
+                // (an IQ3 matrix as an exact Q6_K copy: iq3_to_q6k)
                 let mut put = |mx: &Mat, copy: bool| {
-                    if (matches!(mx.ty, 2 | 8 | 14) || native_ext(mx.ty)) && !copy {
-                        (mx.ty, mx.data.as_ptr())
-                    } else {
-                        conv.push(to_q8_0(mx));
-                        (8, conv.last().unwrap().as_ptr())
+                    let t = up_ty(mx, copy);
+                    if t == mx.ty {
+                        return (mx.ty, mx.data.as_ptr());
                     }
+                    let (t, c) = match (t == 14).then(|| iq3_to_q6k(mx)).flatten() {
+                        Some(c) => (14, c),
+                        None => (8, to_q8_0(mx)),
+                    };
+                    conv.push(c);
+                    (t, conv.last().unwrap().as_ptr())
                 };
                 let ((gty, gptr), (uty, uptr), (dty, dptr)) = (put(&gm, false), put(&um, false), put(&dm, narrowed));
                 // SAFETY: the mmap and conv's buffers (growing conv does not move them) outlive the upload
@@ -360,10 +505,18 @@ mod imp {
         // the count asked for, which a profile passes on: not the 0 a first session (no usage file yet) or a refused
         // file leaves. A dense model asks for its one expert a layer
         HOT_ASKED.store(if dense { k } else { asked }, std::sync::atomic::Ordering::Relaxed);
-        let t = match build(w, n_layer, groups, k, &profile) {
-            Err(e) if k > 0 && !e.is_empty() => {
-                eprintln!("npu: with {k} hot experts a layer: {e}; trying the dense products alone");
-                build(w, n_layer, groups, 0, &profile)
+        // TORC_NPU_HOT_MB: the hot experts by a budget of NPU memory across all layers instead of k a layer (choose)
+        let mb = if dense || k == 0 { 0 } else { crate::switches::num::<usize>("TORC_NPU_HOT_MB").unwrap_or(0) };
+        let pick = choose(w, n_layer, groups, k, &profile, mb);
+        if mb > 0 {
+            let n: usize = pick.iter().map(|p| p.len()).sum();
+            let most = pick.iter().map(|p| p.len()).max().unwrap_or(0);
+            eprintln!("npu: TORC_NPU_HOT_MB={mb}: {n} hot experts, up to {most} in a layer");
+        }
+        let t = match build(w, n_layer, groups, &pick) {
+            Err(e) if pick.iter().any(|p| !p.is_empty()) && !e.is_empty() => {
+                eprintln!("npu: with the hot experts: {e}; trying the dense products alone");
+                build(w, n_layer, groups, &[])
             }
             r => r,
         };
@@ -457,6 +610,44 @@ mod imp {
 
     pub fn set_situ(beta: f32, lb: f32) -> bool {
         TIER.get().is_some_and(|t| t.lock().unwrap().npu.set_situ(beta, lb))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Random IQ3 rows (every byte pattern is a valid block; d set to a normal fp16) convert to Q6_K rows that
+        /// dequantise to the same bits.
+        #[test]
+        fn iq3_to_q6k_is_exact() {
+            let mut s = 0x2545_f491_4f6c_dd1du64;
+            let mut rnd = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s as u8
+            };
+            for (ty, bs) in [(18u32, 98usize), (21, 110)] {
+                let (rows, cols) = (3, 512);
+                let mut data = vec![0u8; rows * cols / 256 * bs];
+                for (i, b) in data.chunks_exact_mut(bs).enumerate() {
+                    b.iter_mut().for_each(|x| *x = rnd());
+                    // d: a normal fp16 between about 1e-4 and 1e-2, and one block of zero
+                    let d = if i == 1 { 0 } else { 0x0c00 + (rnd() as u16) * 16 };
+                    b[..2].copy_from_slice(&d.to_le_bytes());
+                }
+                let m = Mat { ty, rows, cols, data: &data };
+                let q6 = iq3_to_q6k(&m).expect("exact");
+                let (mut a, mut b) = (vec![0f32; rows * cols], vec![0f32; rows * cols]);
+                kernels::ops::dequantize(ty, &data, &mut a);
+                kernels::ops::dequantize(14, &q6, &mut b);
+                for (x, y) in a.iter().zip(&b) {
+                    // (a zero block's -0 comes back as 0: the same number)
+                    assert!(x == y && (*x == 0.0 || x.to_bits() == y.to_bits()), "type {ty}: {x} v {y}");
+                }
+                assert!(a.iter().any(|&x| x != 0.0));
+            }
+        }
     }
 }
 

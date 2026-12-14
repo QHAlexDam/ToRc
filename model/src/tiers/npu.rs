@@ -246,6 +246,15 @@ mod imp {
         crate::pipe::own_layers(n_layer as usize).map_or(0..n_layer, |(a, b)| a as u32..b as u32)
     }
 
+    /// The device layer's parallel for (Npu::set_par): the pool's, unless this thread is already inside a pool job.
+    fn par_copy(n: usize, f: &(dyn Fn(usize) + Sync)) {
+        if crate::pool::in_job() {
+            (0..n).for_each(f);
+        } else {
+            crate::pool::par_for(n, f);
+        }
+    }
+
     /// The hot experts of each layer (pick[l]) from the profile: the k most used of each layer, or, with a budget in
     /// MiB (TORC_NPU_HOT_MB), the most used per MiB of NPU memory across all layers, at most 64 a layer (one graph's
     /// worth), until the budget is spent. The budget form is abliter8's Qwen4Snap35B (IP540_HOT_MB, MIT): a layer whose
@@ -303,6 +312,12 @@ mod imp {
             Ok(None) => return Err(String::new()),
             Err(e) => return Err(e),
         };
+        // the copies in and out of a big graph over the pool (14 Dec 2026: at 13K they were 7 s of 103, on one
+        // thread). Not with TORC_NPU_ASYNC, whose helper thread starts graphs while the pool runs; TORC_NPU_PARCOPY=0
+        // keeps them on one thread
+        if !crate::switches::on("TORC_NPU_ASYNC") && !crate::switches::is("TORC_NPU_PARCOPY", "0") {
+            npu.set_par(par_copy);
+        }
         let own = own_layers(n_layer);
         let mut pending = Vec::new();
         // Q8_0 copies of matrices the NPU cannot take as they are, kept until the upload

@@ -51,6 +51,13 @@ unsafe extern "system" {
 #[cfg(windows)]
 const THREAD_PRIORITY_HIGHEST: i32 = 2;
 
+/// A parallel for over the caller's pool (set_par): item i of n, each on one of the pool's threads.
+pub type ParFor = fn(usize, &(dyn Fn(usize) + Sync));
+
+/// The bytes a piece of a parallel copy moves (set_par), and the fewest bytes a graph's copies need to be split at all.
+const PIECE: usize = 256 << 10;
+const PAR_MIN: usize = 1 << 20;
+
 /// The nodes a graph may hold (per group: an input, its products, and four for a feed-forward).
 const GRAPH: usize = 400;
 
@@ -120,6 +127,8 @@ pub struct Npu {
     copy_in_s: f64,
     copy_out_s: f64,
     build_s: f64,
+    /// the caller's pool, for the copies in and out of a big graph (set_par); None copies on the calling thread
+    par: Option<ParFor>,
 }
 
 // SAFETY: one engine owns it and drives it from one thread (load, begin, finish: model/src/tiers/npu.rs), and &mut self
@@ -186,7 +195,16 @@ impl Npu {
             copy_in_s: 0.0,
             copy_out_s: 0.0,
             build_s: 0.0,
+            par: None,
         }))
+    }
+
+    /// Splits a big graph's input and output copies over the caller's pool: each tensor's bytes in pieces of 256 KiB,
+    /// each piece one ggml_backend_tensor_set / _get at its offset (a plain copy for the graph's own tensors), so the
+    /// bytes land as one call would put them. The caller must only use the NPU from the thread that runs the pool, and
+    /// never from inside one of its jobs.
+    pub fn set_par(&mut self, p: ParFor) {
+        self.par = Some(p);
     }
 
     /// The fewest tokens a block needs to use the NPU (TORC_NPU_MIN_N, 32).
@@ -497,8 +515,25 @@ impl Npu {
             }
             let tc = Instant::now();
             self.build_s += (tc - tb).as_secs_f64();
-            for (x, &xt) in g.iter().zip(&xs) {
-                (f.ggml_backend_tensor_set)(xt, x.x.cast(), 0, (f.ggml_nbytes)(xt));
+            // (tensor, source, bytes) as addresses, so the pieces can go to other threads
+            let jobs: Vec<(usize, usize, usize)> =
+                g.iter().zip(&xs).map(|(x, &xt)| (xt as usize, x.x as usize, (f.ggml_nbytes)(xt))).collect();
+            let set = f.ggml_backend_tensor_set;
+            let total: usize = jobs.iter().map(|j| j.2).sum();
+            match self.par.filter(|_| total >= PAR_MIN) {
+                Some(par) => {
+                    let pieces = pieces_of(&jobs);
+                    // SAFETY: each piece is a distinct byte range of a tensor of this graph, from the caller's input
+                    par(pieces.len(), &|i| {
+                        let (t, src, off, len) = pieces[i];
+                        set(t as T, (src + off) as *const std::ffi::c_void, off, len);
+                    });
+                }
+                None => {
+                    for &(t, src, len) in &jobs {
+                        set(t as T, src as *const std::ffi::c_void, 0, len);
+                    }
+                }
             }
             self.copy_in_s += tc.elapsed().as_secs_f64();
             if (f.ggml_backend_graph_compute_async)(self.g.be, gf) != 0 {
@@ -525,21 +560,53 @@ impl Npu {
         self.wait_s += t0.elapsed().as_secs_f64();
         let tc = Instant::now();
         let f = &self.g.f;
-        for o in &self.out {
-            // SAFETY: the outputs are the graph's, and computed (the helper synchronised); y holds n rows at stride (by
-            // begin's contract)
-            unsafe {
-                if o.stride == o.rows {
-                    (f.ggml_backend_tensor_get)(o.t, o.y.cast(), 0, o.rows * o.n * 4);
-                    continue;
+        let total: usize = self.out.iter().map(|o| o.rows * o.n * 4).sum();
+        if let Some(par) = self.par.filter(|_| total >= PAR_MIN) {
+            // pieces of whole token rows: an output at its own stride goes row block by row block straight into y
+            let get = f.ggml_backend_tensor_get;
+            let mut pieces: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
+            for o in &self.out {
+                let per = (PIECE / (o.rows * 4)).max(1);
+                let mut v = 0;
+                while v < o.n {
+                    let k = per.min(o.n - v);
+                    pieces.push((o.t as usize, o.y as usize, o.rows, o.stride, v, k));
+                    v += k;
                 }
-                let need = o.rows * o.n;
-                if self.stage.len() < need {
-                    self.stage.resize(need, 0.0);
+            }
+            // SAFETY: as below; each piece writes its own token rows of y
+            par(pieces.len(), &|i| unsafe {
+                let (t, y, rows, stride, v0, k) = pieces[i];
+                let y = y as *mut f32;
+                if stride == rows {
+                    get(t as T, y.add(v0 * rows).cast(), v0 * rows * 4, k * rows * 4);
+                } else {
+                    for v in v0..v0 + k {
+                        get(t as T, y.add(v * stride).cast(), v * rows * 4, rows * 4);
+                    }
                 }
-                (f.ggml_backend_tensor_get)(o.t, self.stage.as_mut_ptr().cast(), 0, need * 4);
-                for v in 0..o.n {
-                    std::ptr::copy_nonoverlapping(self.stage.as_ptr().add(v * o.rows), o.y.add(v * o.stride), o.rows);
+            });
+        } else {
+            for o in &self.out {
+                // SAFETY: the outputs are the graph's, and computed (the helper synchronised); y holds n rows at
+                // stride (by begin's contract)
+                unsafe {
+                    if o.stride == o.rows {
+                        (f.ggml_backend_tensor_get)(o.t, o.y.cast(), 0, o.rows * o.n * 4);
+                        continue;
+                    }
+                    let need = o.rows * o.n;
+                    if self.stage.len() < need {
+                        self.stage.resize(need, 0.0);
+                    }
+                    (f.ggml_backend_tensor_get)(o.t, self.stage.as_mut_ptr().cast(), 0, need * 4);
+                    for v in 0..o.n {
+                        std::ptr::copy_nonoverlapping(
+                            self.stage.as_ptr().add(v * o.rows),
+                            o.y.add(v * o.stride),
+                            o.rows,
+                        );
+                    }
                 }
             }
         }
@@ -569,6 +636,20 @@ impl Npu {
     pub fn copy_stats(&self) -> (f64, f64, f64) {
         (self.build_s, self.copy_in_s, self.copy_out_s)
     }
+}
+
+/// A graph's input copies as pieces of at most PIECE bytes: (tensor, source, offset, bytes).
+fn pieces_of(jobs: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize, usize)> {
+    let mut v = Vec::new();
+    for &(t, src, len) in jobs {
+        let mut off = 0;
+        while off < len {
+            let k = PIECE.min(len - off);
+            v.push((t, src, off, k));
+            off += k;
+        }
+    }
+    v
 }
 
 impl Drop for Npu {

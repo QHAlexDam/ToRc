@@ -119,6 +119,8 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_NPU_PROFILE`, `TORC_NPU_HOT`, `TORC_NPU_HOT_MIN`, `TORC_NPU_PAD` | setting: `TORC_NPU_PROFILE`, `TORC_NPU_HOT`; the rest development | hot experts on the NPU: a usage file to take them from (default: the one this machine keeps for the model, on one machine or two), how many a layer (16, or 32 on one machine with the Qwen3.6-35B and the other Qwen3.5 / 3.6 MoE models when the whole model fits with 8 GB to spare, or 24 with Qwen4 under the same condition; `0` none) |
 | `TORC_NPU_ASYNC`, `TORC_NPU_GUIDED`, `TORC_NPU_WARM`, `TORC_NPU_Q8`, `TORC_NPU_HEAD`, `TORC_NPU_HELPER_PRIO` | development | scheduling and form of the NPU work |
 | `TORC_NPU_SHARED` | development | `0` keeps the shared expert on the CPU |
+| `TORC_NPU_ROUTER` | development | `1`: the routers go to the NPU with the dense set and a prompt block's router logits come from it (the routing can then differ from the CPU path's at near ties: checked by KL) |
+| `TORC_NPU_NATIVE` | development | `1`: with an NPU runtime that takes them (GenieX v0.13.0), dense weights in Q4_K, Q5_K and BF16 go up as they are instead of as Q8_0 copies (exact, and smaller) |
 
 ## GPU (Vulkan, through wgpu; in the release zips, or built with the `gpu` feature)
 

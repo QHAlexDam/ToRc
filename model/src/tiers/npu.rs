@@ -323,7 +323,9 @@ mod imp {
         // Q8_0 copies of matrices the NPU cannot take as they are, kept until the upload
         let mut conv: Vec<Vec<u8>> = Vec::new();
         for l in own.clone() {
-            for name in DENSE {
+            // TORC_NPU_ROUTER=1: the routers go up with the dense set (moe.rs asks for a prompt block's logits)
+            let router = crate::moe::npu_router().then_some("ffn_gate_inp.weight");
+            for name in DENSE.into_iter().chain(router) {
                 if let Some(t) = w.tensor(&format!("blk.{l}.{name}")) {
                     let (cols, rows) = t.shape();
                     // a type the NPU does not take goes up as a Q8_0 copy, still found by the mapped matrix's address:

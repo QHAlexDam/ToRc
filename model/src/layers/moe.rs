@@ -1187,6 +1187,12 @@ fn router_f32() -> bool {
     *R
 }
 
+/// TORC_NPU_ROUTER=1: the NPU tier holds the routers too and gives a prompt block's router logits (moe_tokens_inner).
+pub fn npu_router() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_NPU_ROUTER"));
+    *ON
+}
+
 /// The logits of n tokens from the f32 router (TORC_ROUTER_F32), in place of the fp16 ones: one item per tile of up to
 /// 16 tokens, each router row read once for the tile (it stays in L1 while the tile's tokens pass). Each logit is the
 /// same dot_f32 call whatever the tile, so the bits do not depend on the block.
@@ -1745,8 +1751,19 @@ fn moe_tokens_inner(
     // a long block (not qwen4exp): tiles of tokens, each tile against every row, so that a tile's activations stay in
     // the core's cache while the rows stream past (going by rows, every row would re-read all n tokens' activations).
     // Each logit is the same dot_router_n / dot_router call, so the bits are the same
+    // TORC_NPU_ROUTER=1 (with TORC_NPU): a prompt block's router logits from the NPU, which holds the router with the
+    // dense set then (tiers/npu.rs). The routing is then no longer the CPU path's at near ties (checked by KL); off by
+    // default. False when the NPU does not take the block: the CPU paths below run as before
+    let npu_router = n >= 32
+        && gpu.is_none()
+        && ly.router32.is_empty()
+        && npu_router()
+        && w.tensor(&format!("blk.{}.ffn_gate_inp.weight", ly.layer)).is_some_and(|t| {
+            let mut jobs = [(Mat::of(&t), &mut logits[..n * ne])];
+            crate::npu::apply(&mut jobs, xn, n)
+        });
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    if !ly.hc && n >= 32 && ly.router32.is_empty() {
+    if !npu_router && !ly.hc && n >= 32 && ly.router32.is_empty() {
         let threads = pool::get().threads.max(1);
         let tile = (n.div_ceil(2 * threads).div_ceil(4) * 4).clamp(4, 64);
         let lp = SyncPtr::new(&mut logits);
@@ -1775,7 +1792,7 @@ fn moe_tokens_inner(
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let by_rows = true;
     // TORC_ROUTER_F32=1: the logits come from the f32 router alone (logits_f32), so the fp16 / f64 sums are skipped
-    if by_rows && ly.router32.is_empty() {
+    if !npu_router && by_rows && ly.router32.is_empty() {
         let lp = SyncPtr::new(&mut logits);
         pool::par_for(ne.div_ceil(8), &|i| {
             for e in i * 8..(i * 8 + 8).min(ne) {

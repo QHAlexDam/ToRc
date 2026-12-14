@@ -798,6 +798,32 @@ fn token_on() -> bool {
     *ON
 }
 
+/// TORC_ATTN_Q8=1 (ARM with dotprod; off by default): a sixteen-bit cache's QSA list path (Fattn::item) over the cache's
+/// int8 copy (attn::Q8Copy: a scale per 32 numbers), with the queries at int8 the same way and each score a sum of
+/// integer dots, a block at a time (neon::q8_step_list). The bits are then no longer the default's: the keys, values
+/// and queries carry int8 rounding. Without dotprod, or on any other processor, the switch does nothing.
+pub(crate) fn q8_on() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            crate::switches::on("TORC_ATTN_Q8") && std::arch::is_aarch64_feature_detected!("dotprod")
+        });
+        #[cfg(test)]
+        if TEST_Q8.load(Ordering::Relaxed) {
+            return std::arch::is_aarch64_feature_detected!("dotprod");
+        }
+        *ON
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+/// Tests only: TORC_ATTN_Q8 on without the environment (set while holding pool::one_caller, as TEST_DENSE).
+#[cfg(all(test, target_arch = "aarch64"))]
+static TEST_Q8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Tests only: keep prompt blocks on the dense path (the reference the gather is compared with), set while holding
 /// pool::one_caller, which every test that runs attention takes.
 #[cfg(test)]
@@ -994,6 +1020,44 @@ impl Fattn {
         let first_page = if self.window > 0 { (pos0 + 1).saturating_sub(self.window) / PAGE } else { 0 };
         let pages = (pos0 + n - 1) / PAGE + 1 - first_page;
         let threads = crate::pool::get().threads.max(1);
+        // TORC_ATTN_Q8=1 (ARM), a selection over a sixteen-bit cache whose int8 copy is current for every position the
+        // block sees (attn.rs brings it up to date before the call; a cache without one stays on the exact path): the
+        // call's queries go to int8 here, a scale per 32 numbers, once for all the pages and items that read them. A
+        // query's int8 row depends on that query alone, so a token still gives the same bits alone or in a block
+        #[cfg(target_arch = "aarch64")]
+        let q8_here = sel.is_some()
+            && ex.is_none()
+            && self.window == 0
+            && !kv.ring
+            && q8_on()
+            && gather_on()
+            && list_on()
+            && kv.q8_ready(hd, pos0 + n);
+        #[cfg(target_arch = "aarch64")]
+        let mut q8i = crate::scratch::buf::<i8>("fattn.q8qi", if q8_here { n * qd } else { 0 });
+        #[cfg(target_arch = "aarch64")]
+        let mut q8s = crate::scratch::buf::<f32>("fattn.q8qs", if q8_here { n * nh * (hd / neon::Q8B) } else { 0 });
+        #[cfg(target_arch = "aarch64")]
+        if q8_here {
+            let nsc = nh * (hd / neon::Q8B);
+            let (ip, sp) = (SyncPtr::new(&mut q8i[..]), SyncPtr::new(&mut q8s[..]));
+            let one = |j: usize| {
+                // SAFETY: token j's rows of the two buffers are inside them and belong to this task alone
+                let (qi, qs) = unsafe { (ip.slice(j * qd, qd), sp.slice(j * nsc, nsc)) };
+                neon::q8_quantize(&q[j * qd..(j + 1) * qd], qi, qs);
+            };
+            if n >= 16 {
+                crate::pool::par_for_dynamic(n, &one);
+            } else {
+                for j in 0..n {
+                    one(j);
+                }
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        let q8q: Option<(&[i8], &[f32])> = if q8_here { Some((&q8i[..], &q8s[..])) } else { None };
+        #[cfg(not(target_arch = "aarch64"))]
+        let q8q: Option<(&[i8], &[f32])> = None;
         // ARM, a prompt block whose every token has a selection, on the gather's list path: an item is one (token, KV
         // head) over all of the token's pages, its partials in the thread's own scratch and combined at once. The
         // pages go through item() and the rows through combine() as below, in the same order, so the bits are the
@@ -1028,7 +1092,7 @@ impl Fattn {
                     h0: kvh * group,
                 };
                 for page in 0..pj {
-                    self.item(kv, q, qd, j, j + 1, pos0, kvh, page, 0, group, &parts, page, sel, ex);
+                    self.item(kv, q, qd, j, j + 1, pos0, kvh, page, 0, group, &parts, page, sel, ex, q8q);
                 }
                 for g in 0..group {
                     let h = kvh * group + g;
@@ -1088,6 +1152,7 @@ impl Fattn {
                 page,
                 sel,
                 ex,
+                q8q,
             );
         };
         let op = SyncPtr::new(out);
@@ -1173,7 +1238,8 @@ impl Fattn {
     /// tokens j0..j1, and query heads g0..g0 + heads of the KV head's group. A (token, head) pair is a slot, and each
     /// slot's partial goes to `parts`. A token whose own position comes before the page has no slot here: the second
     /// stage never reads a page past a token's own. The kernels take slots in batches (BATCHES), so that a batch's
-    /// scores fit in L1 and its accumulators in registers; a slot's numbers do not depend on its batch.
+    /// scores fit in L1 and its accumulators in registers; a slot's numbers do not depend on its batch. `q8q` is the
+    /// call's queries at int8 with their block scales (run_block_ex, TORC_ATTN_Q8), laid out as q, or None.
     #[allow(clippy::too_many_arguments)]
     fn item(
         &self,
@@ -1191,7 +1257,10 @@ impl Fattn {
         slot_page: usize,
         sel: Option<&Sel>,
         ex: Option<&Extras>,
+        q8q: Option<(&[i8], &[f32])>,
     ) {
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = q8q;
         let (hd, group) = (self.head_dim, self.n_head / self.n_head_kv);
         // SAFETY (both): the slots (j, g) of this item's (KV head, page) are its own partials and no other item's
         let stat = |j: usize, g: usize| unsafe { parts.stat(slot_page, j, kvh * group + g) };
@@ -1452,6 +1521,111 @@ impl Fattn {
             // TORC_QSA_LIST=0 keeps the runs
             #[cfg(target_arch = "aarch64")]
             if ex.is_none() && self.window == 0 && kv.k32.is_empty() && list_on() {
+                // TORC_ATTN_Q8=1, a sixteen-bit cache whose int8 copy is current (run_block_ex checked, and made q8q):
+                // the token's list of visible positions as below, but the rows are read where they lie in the copy
+                // (a page of int8 rows is a quarter of the two sixteen-bit copies the list makes), the scores are
+                // integer dots a block of 32 at a time, and the values are the int8 rows times their block scales.
+                // Only the values' block scales are gathered, a column a block, so that a block's weights are scaled
+                // four at a time. A slot's numbers depend on its own query and the rows alone, as on every path
+                if let Some((qi8, qs8)) = q8q {
+                    let (nb, nh, c8) = (hd / neon::Q8B, self.n_head, &kv.q8);
+                    let mut at = crate::scratch::buf::<u16>("fattn.gat", PAGE);
+                    let mut vsl = crate::scratch::buf::<f32>("fattn.q8vs", nb * PAGE);
+                    let mut wb = crate::scratch::buf::<f32>("fattn.q8w", 8 * PAGE);
+                    for tok in first..j1 {
+                        let (ts0, ts1) = ((tok - first) * heads, (tok - first + 1) * heads);
+                        let Some((from, to)) = seen(tok) else {
+                            for s in ts0..ts1 {
+                                post(s, &mut sc[..PAGE]);
+                            }
+                            continue;
+                        };
+                        let lim = se.nv[tok] as usize * se.kp;
+                        let picked = &se.rows[tok * se.stride..];
+                        let mut cnt = 0;
+                        for i in from..to {
+                            let t = page_lo + i;
+                            if t >= lim || picked[t / se.kp] != 0 {
+                                at[cnt] = i as u16;
+                                cnt += 1;
+                            }
+                        }
+                        if cnt == 0 {
+                            // nothing picked on this page: the empty partial post writes (values left unwritten)
+                            for s in ts0..ts1 {
+                                let (j, g) = slot(s);
+                                let p = stat(j, g);
+                                p[0] = f32::NEG_INFINITY;
+                                p[1] = 0.0;
+                            }
+                            continue;
+                        }
+                        for (c, &i) in at[..cnt].iter().enumerate() {
+                            let r = (base + i as usize) * nb;
+                            for b in 0..nb {
+                                vsl[b * PAGE + c] = c8.vs[r + b];
+                            }
+                        }
+                        let mut s0 = ts0;
+                        while s0 < ts1 {
+                            let step = batch(ts1 - s0);
+                            let put = |s0: usize, st: &[(f32, f32)]| {
+                                for (k, &(m, l)) in st.iter().enumerate() {
+                                    let (j, g) = slot(s0 + k);
+                                    let p = stat(j, g);
+                                    p[0] = m;
+                                    p[1] = l;
+                                }
+                            };
+                            let outs = |k: usize| {
+                                let (j, g) = slot(s0 + k);
+                                acc(j, g)
+                            };
+                            // the slot's query at int8 and its block scales
+                            let qis = |k: usize| {
+                                let (j, g) = slot(s0 + k);
+                                let h = kvh * group + g;
+                                &qi8[j * qd + h * hd..j * qd + (h + 1) * hd]
+                            };
+                            let qss = |k: usize| {
+                                let (j, g) = slot(s0 + k);
+                                let h = kvh * group + g;
+                                &qs8[(j * nh + h) * nb..(j * nh + h + 1) * nb]
+                            };
+                            let ats = &at[..cnt];
+                            macro_rules! q8_step {
+                                ($n:literal) => {
+                                    put(
+                                        s0,
+                                        &neon::q8_step_list::<$n>(
+                                            &c8.k,
+                                            &c8.ks,
+                                            &c8.v,
+                                            base,
+                                            ats,
+                                            hd,
+                                            self.scale,
+                                            std::array::from_fn(qis),
+                                            std::array::from_fn(qss),
+                                            &mut sc,
+                                            &vsl,
+                                            &mut wb,
+                                            std::array::from_fn(outs),
+                                        ),
+                                    )
+                                };
+                            }
+                            match step {
+                                8 => q8_step!(8),
+                                4 => q8_step!(4),
+                                2 => q8_step!(2),
+                                _ => q8_step!(1),
+                            }
+                            s0 += step;
+                        }
+                    }
+                    return;
+                }
                 macro_rules! list_body {
                     ($E:ty, $kb:expr, $vb:expr) => {{
                         let mut at = crate::scratch::buf::<u16>("fattn.gat", PAGE);
@@ -2510,6 +2684,247 @@ mod neon {
             }
             (m, fold(vld1q_f32(lanes.as_ptr()), vld1q_f32(lanes.as_ptr().add(4))))
         }
+    }
+
+    /// TORC_ATTN_Q8: the numbers a scale covers (attn::Q8_BLOCK).
+    pub(super) const Q8B: usize = crate::attn::Q8_BLOCK;
+
+    /// The value scales weights_list is given on the Q8 path, whose block scales hold the rows' own: all 1.
+    static Q8_ONES: [f32; PAGE] = [1.0; PAGE];
+
+    /// Query rows as int8 with a scale per Q8B numbers (the block's largest magnitude / 127, each number rounded to
+    /// the nearest step, ties to even; a block of zeros gets scale 0): q[i] is about qi[i] x qs[i / Q8B].
+    pub(super) fn q8_quantize(q: &[f32], qi: &mut [i8], qs: &mut [f32]) {
+        assert!(q.len().is_multiple_of(Q8B) && qi.len() >= q.len() && qs.len() >= q.len() / Q8B);
+        for ((x, y), s) in q.chunks_exact(Q8B).zip(qi.chunks_exact_mut(Q8B)).zip(qs.iter_mut()) {
+            let m = x.iter().fold(0f32, |a, &v| a.max(v.abs()));
+            let up = if m > 0.0 { 127.0 / m } else { 0.0 };
+            for (o, &v) in y.iter_mut().zip(x) {
+                *o = (v * up).round_ties_even() as i32 as i8;
+            }
+            *s = m / 127.0;
+        }
+    }
+
+    /// SDOT: acc.4s += a.16b . b.16b, four signed bytes to each sum (as fast::arm's).
+    #[inline]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn q8_sdot(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        unsafe {
+            std::arch::asm!("sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b", acc = inout(vreg) acc, a = in(vreg) a,
+                b = in(vreg) b, options(pure, nomem, nostack));
+        }
+        acc
+    }
+
+    /// TORC_ATTN_Q8's scores of NS slots over a list: entry c is row base + at[c] of the int8 keys k (hd a row) with
+    /// its hd / Q8B block scales in ks. A block's product with a query's block is an exact integer sum (two SDOTs;
+    /// at most 32 x 127 x 127), and the score is the sum over the blocks of (sum x the query's block scale) x the
+    /// key's block scale, times `scale`. Four blocks go at a time: their sums are folded into one register's four
+    /// lanes (each exact as a float), multiplied by the query's four scales and added, times the key's four, into four
+    /// float lanes that are summed at the end of the row; blocks past the last four are added one by one. A slot's
+    /// score is its own lanes in that fixed order, so it has the same bits in a batch of any size. Slot s's score of
+    /// entry c goes to sc[s PAGE + c].
+    ///
+    /// # Safety
+    /// The processor has dotprod; rows base + at[c] of k and ks, hd numbers of each qi, hd / Q8B of each qs, and
+    /// at.len() numbers of each of sc's NS rows are in bounds.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "dotprod")]
+    pub(super) unsafe fn q8_scores<const NS: usize>(
+        k: *const i8,
+        ks: *const f32,
+        base: usize,
+        at: &[u16],
+        hd: usize,
+        scale: f32,
+        qi: [*const i8; NS],
+        qs: [*const f32; NS],
+        sc: *mut f32,
+    ) {
+        unsafe {
+            let nb = hd / Q8B;
+            for (c, &i) in at.iter().enumerate() {
+                let r = base + i as usize;
+                let (kr, kb) = (k.add(r * hd), ks.add(r * nb));
+                let mut f = [vdupq_n_f32(0.0); NS];
+                let mut tail = [0.0f32; NS];
+                let mut b = 0;
+                while b + 4 <= nb {
+                    // four blocks of the key row: eight registers, shared by the slots
+                    let mut kk = [vdupq_n_s8(0); 8];
+                    for (j, x) in kk.iter_mut().enumerate() {
+                        *x = vld1q_s8(kr.add(b * Q8B + 16 * j));
+                    }
+                    let ksv = vld1q_f32(kb.add(b));
+                    for s in 0..NS {
+                        let qp = qi[s].add(b * Q8B);
+                        let mut a = [vdupq_n_s32(0); 4];
+                        for (j, x) in a.iter_mut().enumerate() {
+                            *x = q8_sdot(*x, kk[2 * j], vld1q_s8(qp.add(Q8B * j)));
+                            *x = q8_sdot(*x, kk[2 * j + 1], vld1q_s8(qp.add(Q8B * j + 16)));
+                        }
+                        // each block's four lanes to one: [block 0, block 1, block 2, block 3]
+                        let sums = vpaddq_s32(vpaddq_s32(a[0], a[1]), vpaddq_s32(a[2], a[3]));
+                        let t = vmulq_f32(vcvtq_f32_s32(sums), vld1q_f32(qs[s].add(b)));
+                        f[s] = vfmaq_f32(f[s], t, ksv);
+                    }
+                    b += 4;
+                }
+                while b < nb {
+                    let (k0, k1) = (vld1q_s8(kr.add(b * Q8B)), vld1q_s8(kr.add(b * Q8B + 16)));
+                    let kbs = *kb.add(b);
+                    for s in 0..NS {
+                        let qp = qi[s].add(b * Q8B);
+                        let a = q8_sdot(q8_sdot(vdupq_n_s32(0), k0, vld1q_s8(qp)), k1, vld1q_s8(qp.add(16)));
+                        tail[s] = (vaddvq_s32(a) as f32 * *qs[s].add(b)).mul_add(kbs, tail[s]);
+                    }
+                    b += 1;
+                }
+                for s in 0..NS {
+                    *sc.add(s * PAGE + c) = (vaddvq_f32(f[s]) + tail[s]) * scale;
+                }
+            }
+        }
+    }
+
+    /// TORC_ATTN_Q8's values of NS slots over a list: entry c is row base + at[c] of the int8 values v, whose block
+    /// scales the caller has laid out a column a block (entry c's scale of block b at vsl[b PAGE + c]), and w holds
+    /// the slots' weights (weights_list's, at w[s PAGE + c]). Block by block, each slot's weights are first multiplied
+    /// by the entries' scales of that block (into wb), and then the block's 32 numbers go eight at a time as
+    /// values_rows does: the rows converted to f32 once for every slot, each output's chain of fused multiply-adds
+    /// over the entries in list order, from 0. A slot's chain is its own, so its bits do not depend on its batch.
+    ///
+    /// # Safety
+    /// Rows base + at[c] of v, at.len() rounded up to 4 numbers of each of w's and wb's NS rows and of each of vsl's
+    /// hd / Q8B rows (PAGE apart), and hd numbers of each output are in bounds.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(super) unsafe fn q8_values<const NS: usize>(
+        v: *const i8,
+        base: usize,
+        at: &[u16],
+        hd: usize,
+        w: *const f32,
+        vsl: *const f32,
+        wb: *mut f32,
+        out: [*mut f32; NS],
+    ) {
+        unsafe {
+            let (cnt, nb) = (at.len(), hd / Q8B);
+            for b in 0..nb {
+                for s in 0..NS {
+                    let mut c = 0;
+                    while c < cnt {
+                        let x = vmulq_f32(vld1q_f32(w.add(s * PAGE + c)), vld1q_f32(vsl.add(b * PAGE + c)));
+                        vst1q_f32(wb.add(s * PAGE + c), x);
+                        c += 4;
+                    }
+                }
+                let mut i = b * Q8B;
+                while i < (b + 1) * Q8B {
+                    let mut a0 = [vdupq_n_f32(0.0); NS];
+                    let mut a1 = [vdupq_n_f32(0.0); NS];
+                    let mut t = 0;
+                    while t + 4 <= cnt {
+                        let (l0, h0) = <i8 as Row>::row8(v.add((base + at[t] as usize) * hd + i));
+                        let (l1, h1) = <i8 as Row>::row8(v.add((base + at[t + 1] as usize) * hd + i));
+                        let (l2, h2) = <i8 as Row>::row8(v.add((base + at[t + 2] as usize) * hd + i));
+                        let (l3, h3) = <i8 as Row>::row8(v.add((base + at[t + 3] as usize) * hd + i));
+                        for s in 0..NS {
+                            let wt = vld1q_f32(wb.add(s * PAGE + t));
+                            a0[s] = vfmaq_laneq_f32::<0>(a0[s], l0, wt);
+                            a1[s] = vfmaq_laneq_f32::<0>(a1[s], h0, wt);
+                            a0[s] = vfmaq_laneq_f32::<1>(a0[s], l1, wt);
+                            a1[s] = vfmaq_laneq_f32::<1>(a1[s], h1, wt);
+                            a0[s] = vfmaq_laneq_f32::<2>(a0[s], l2, wt);
+                            a1[s] = vfmaq_laneq_f32::<2>(a1[s], h2, wt);
+                            a0[s] = vfmaq_laneq_f32::<3>(a0[s], l3, wt);
+                            a1[s] = vfmaq_laneq_f32::<3>(a1[s], h3, wt);
+                        }
+                        t += 4;
+                    }
+                    while t < cnt {
+                        let (lo, hi) = <i8 as Row>::row8(v.add((base + at[t] as usize) * hd + i));
+                        for s in 0..NS {
+                            let ws = *wb.add(s * PAGE + t);
+                            a0[s] = vfmaq_n_f32(a0[s], lo, ws);
+                            a1[s] = vfmaq_n_f32(a1[s], hi, ws);
+                        }
+                        t += 1;
+                    }
+                    for s in 0..NS {
+                        vst1q_f32(out[s].add(i), a0[s]);
+                        vst1q_f32(out[s].add(i + 4), a1[s]);
+                    }
+                    i += 8;
+                }
+            }
+        }
+    }
+
+    /// step_list for TORC_ATTN_Q8: one batch of NS slots over a token's list of picked positions of a page, read
+    /// from the cache's int8 copy where they lie (k, ks and v are the copy's; entry c is row base + at[c]). The scores
+    /// (q8_scores, over the slots' int8 queries qi and their block scales qs), each slot's weights (weights_list as on
+    /// every list path, with value scales of 1: the copy's block scales hold the rows' own) and the values (q8_values,
+    /// vsl being the entries' value block scales a column a block, wb scratch of NS rows of PAGE). Returns each slot's
+    /// largest score and weight sum; the values are written from 0.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(super) fn q8_step_list<const NS: usize>(
+        k: &[i8],
+        ks: &[f32],
+        v: &[i8],
+        base: usize,
+        at: &[u16],
+        hd: usize,
+        scale: f32,
+        qi: [&[i8]; NS],
+        qs: [&[f32]; NS],
+        sc: &mut [f32],
+        vsl: &[f32],
+        wb: &mut [f32],
+        out: [&mut [f32]; NS],
+    ) -> [(f32, f32); NS] {
+        let (cnt, nb) = (at.len(), hd / Q8B);
+        assert!(cnt > 0 && cnt <= PAGE && hd.is_multiple_of(Q8B) && at.windows(2).all(|p| p[0] < p[1]));
+        // the list is increasing, so its last entry is the farthest row
+        let end = base + at[cnt - 1] as usize + 1;
+        assert!(at[cnt - 1] as usize <= PAGE - 1 && k.len() >= end * hd && v.len() >= end * hd && ks.len() >= end * nb);
+        assert!(sc.len() >= NS * PAGE && wb.len() >= NS * PAGE && vsl.len() >= nb * PAGE);
+        assert!(qi.iter().all(|q| q.len() >= hd) && qs.iter().all(|q| q.len() >= nb));
+        assert!(out.iter().all(|o| o.len() >= hd) && std::arch::is_aarch64_feature_detected!("dotprod"));
+        // SAFETY: dotprod is there, and the rows, the queries, their scales and the scores' rows are in bounds (all
+        // checked above)
+        unsafe {
+            q8_scores::<NS>(
+                k.as_ptr(),
+                ks.as_ptr(),
+                base,
+                at,
+                hd,
+                scale,
+                qi.map(|q| q.as_ptr()),
+                qs.map(|q| q.as_ptr()),
+                sc.as_mut_ptr(),
+            )
+        };
+        let st = std::array::from_fn(|s| weights_list(&mut sc[s * PAGE..(s + 1) * PAGE], at, &Q8_ONES));
+        // SAFETY: the rows, the weights' and the scratch's rows of PAGE (cnt rounded up to 4 is at most PAGE), the
+        // scales' columns and the output rows are in bounds (checked above)
+        unsafe {
+            q8_values::<NS>(
+                v.as_ptr(),
+                base,
+                at,
+                hd,
+                sc.as_ptr(),
+                vsl.as_ptr(),
+                wb.as_mut_ptr(),
+                out.map(|o| o.as_mut_ptr()),
+            )
+        };
+        st
     }
 
     /// values_rows over a list of cnt cache rows with the weights w[s PAGE + c] (weights_list's): each output written
@@ -3623,6 +4038,201 @@ mod tests {
         }
     }
 
+    /// TORC_ATTN_Q8's kernels against their definition in f64 on the int8 copy (block by block: the integer sum times
+    /// the two block scales; a value the weight times the int8 number times its block scale), for heads of whole
+    /// fours of blocks, of a four and a rest, and of fewer than four; the scores within int8 rounding of the exact
+    /// ones over the sixteen-bit rows; and a slot alone giving the bits it has in a batch of eight.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn q8_kernels_are_their_definition() {
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            return;
+        }
+        let _one = one_caller();
+        let mut s = 0x0851_2026_1214_0001u64;
+        for &(hd, cap) in &[(256usize, 600usize), (160, 520), (96, 300), (32, 300)] {
+            let nb = hd / neon::Q8B;
+            let mut kv = cache(&mut s, 2, hd, cap, true);
+            kv.q8_sync(hd, cap);
+            assert!(kv.q8_ready(hd, cap));
+            let c8 = &kv.q8;
+            let q: Vec<f32> = (0..8 * hd).map(|_| rnd(&mut s)).collect();
+            let (mut qi, mut qs) = (vec![0i8; 8 * hd], vec![0f32; 8 * nb]);
+            neon::q8_quantize(&q, &mut qi, &mut qs);
+            // a list with gaps and a count that is no multiple of four, in KV head 1's rows
+            let base = cap + 37;
+            let at: Vec<u16> = (0..PAGE as u16).filter(|&i| i % 3 != 1 && (i as usize) < cap - 40).collect();
+            let cnt = at.len();
+            assert!(cnt % 4 != 0);
+            let scale = 0.05f32;
+            let mut sc = vec![0f32; 8 * PAGE];
+            let qip: [*const i8; 8] = std::array::from_fn(|h| qi[h * hd..].as_ptr());
+            let qsp: [*const f32; 8] = std::array::from_fn(|h| qs[h * nb..].as_ptr());
+            // SAFETY: dotprod is there (checked above); the rows, the queries and the scores are in bounds
+            unsafe {
+                neon::q8_scores::<8>(c8.k.as_ptr(), c8.ks.as_ptr(), base, &at, hd, scale, qip, qsp, sc.as_mut_ptr())
+            };
+            let mut def = vec![0f64; 8 * cnt];
+            for h in 0..8 {
+                for (c, &i) in at.iter().enumerate() {
+                    let r = base + i as usize;
+                    let mut x = 0f64;
+                    for b in 0..nb {
+                        let sum: i32 =
+                            (0..32).map(|d| c8.k[r * hd + b * 32 + d] as i32 * qi[h * hd + b * 32 + d] as i32).sum();
+                        x += sum as f64 * qs[h * nb + b] as f64 * c8.ks[r * nb + b] as f64;
+                    }
+                    def[h * cnt + c] = x * scale as f64;
+                }
+            }
+            let top = def.iter().fold(0f64, |m, v| m.max(v.abs()));
+            // the exact scores of the same sixteen-bit rows
+            let (mut k16, mut ksl) = (vec![0i16; cnt * hd], vec![0f32; cnt]);
+            for (c, &i) in at.iter().enumerate() {
+                let r = base + i as usize;
+                k16[c * hd..(c + 1) * hd].copy_from_slice(&kv.k16[r * hd..(r + 1) * hd]);
+                ksl[c] = kv.k_scale[r];
+            }
+            let mut exact = vec![0f32; 8 * PAGE];
+            let rows: [&[f32]; 8] = std::array::from_fn(|h| &q[h * hd..(h + 1) * hd]);
+            neon::scores_list::<8, i16>(&k16, &ksl, cnt, hd, scale, rows, &mut exact);
+            let mut one = vec![0f32; PAGE];
+            // SAFETY: as above
+            unsafe {
+                neon::q8_scores::<1>(
+                    c8.k.as_ptr(),
+                    c8.ks.as_ptr(),
+                    base,
+                    &at,
+                    hd,
+                    scale,
+                    [qip[5]],
+                    [qsp[5]],
+                    one.as_mut_ptr(),
+                )
+            };
+            for h in 0..8 {
+                for c in 0..cnt {
+                    let (got, d) = (sc[h * PAGE + c], def[h * cnt + c]);
+                    assert!((got as f64 - d).abs() <= 1e-5 * top, "hd {hd}: slot {h} entry {c}: {got} for {d}");
+                    let e = exact[h * PAGE + c];
+                    assert!((got - e).abs() as f64 <= 2e-2 * top, "hd {hd}: slot {h} entry {c}: {got}, exact {e}");
+                }
+            }
+            assert!((0..cnt).all(|c| one[c].to_bits() == sc[5 * PAGE + c].to_bits()), "hd {hd}: a slot alone differs");
+            // the values, with weights of any size
+            let w: Vec<f32> = (0..8 * PAGE).map(|_| rnd(&mut s).abs()).collect();
+            let mut vsl = vec![0f32; nb * PAGE];
+            for (c, &i) in at.iter().enumerate() {
+                for b in 0..nb {
+                    vsl[b * PAGE + c] = c8.vs[(base + i as usize) * nb + b];
+                }
+            }
+            let (mut wb, mut out, mut out1) = (vec![0f32; 8 * PAGE], vec![0f32; 8 * hd], vec![0f32; hd]);
+            let op = out.as_mut_ptr();
+            // SAFETY: the rows, the weights, the scales' columns, the scratch and the output rows are in bounds
+            unsafe {
+                let ops: [*mut f32; 8] = std::array::from_fn(|h| op.add(h * hd));
+                neon::q8_values::<8>(c8.v.as_ptr(), base, &at, hd, w.as_ptr(), vsl.as_ptr(), wb.as_mut_ptr(), ops);
+                neon::q8_values::<1>(
+                    c8.v.as_ptr(),
+                    base,
+                    &at,
+                    hd,
+                    w.as_ptr().add(5 * PAGE),
+                    vsl.as_ptr(),
+                    wb.as_mut_ptr(),
+                    [out1.as_mut_ptr()],
+                );
+            }
+            let mut vdef = vec![0f64; 8 * hd];
+            for h in 0..8 {
+                for (c, &i) in at.iter().enumerate() {
+                    let r = base + i as usize;
+                    for d in 0..hd {
+                        vdef[h * hd + d] +=
+                            w[h * PAGE + c] as f64 * c8.vs[r * nb + d / 32] as f64 * c8.v[r * hd + d] as f64;
+                    }
+                }
+            }
+            let vtop = vdef.iter().fold(0f64, |m, v| m.max(v.abs()));
+            for (i, (&got, &d)) in out.iter().zip(&vdef).enumerate() {
+                assert!((got as f64 - d).abs() <= 1e-4 * vtop, "hd {hd}: value {i}: {got} for {d}");
+            }
+            assert!((0..hd).all(|d| out1[d].to_bits() == out[5 * hd + d].to_bits()), "hd {hd}: values of a slot alone");
+        }
+    }
+
+    /// TORC_ATTN_Q8 through run_block (the switch's path taken directly, not by the environment), on sixteen-bit
+    /// caches with every token selected: with the switch on but no int8 copy the bits are the exact path's; with the
+    /// copy the block is the exact path's result to within int8 rounding (and not its bits); and a token alone gives
+    /// the bits it has in the block, whichever of the two block paths took it.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn q8_block_is_close_and_a_token_is_its_own() {
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            return;
+        }
+        let _one = one_caller();
+        // the switch goes off again however the test ends
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                TEST_Q8.store(false, Ordering::Relaxed);
+            }
+        }
+        let _off = Off;
+        let mut s = 0x0851_2026_1214_0002u64;
+        for &(nh, nkv, hd, n, pos0, density) in &[
+            (16usize, 2usize, 256usize, 40usize, 1100usize, 0.3f32),
+            (16, 2, 128, 24, 700, 0.8),
+            (16, 2, 256, 300, 250, 0.5),
+            (8, 1, 256, 3, 900, 0.4),
+            (16, 2, 160, 5, 600, 0.6),
+        ] {
+            let mut kv = cache(&mut s, nkv, hd, pos0 + n + 3, true);
+            let (qd, kp) = (nh * hd, 4);
+            let stride = (pos0 + n).div_ceil(kp);
+            let q: Vec<f32> = (0..n * qd).map(|_| rnd(&mut s)).collect();
+            let rows: Vec<u8> = (0..n * stride).map(|_| (rnd(&mut s).abs() < density) as u8).collect();
+            let nv: Vec<u32> = (0..n).map(|t| ((pos0 + t + 1) / kp) as u32).collect();
+            let f = Fattn::new(nh, nkv, hd, Some(0.05), 0);
+            let se = Sel { rows: &rows, nv: &nv, stride, kp };
+            let run = |kv: &KvCache| {
+                let mut o = vec![0.0f32; n * qd];
+                f.run_block(kv, &q, qd, n, pos0 as u32, &mut o, Some(&se));
+                o
+            };
+            let exact = run(&kv);
+            TEST_Q8.store(true, Ordering::Relaxed);
+            let no_copy = run(&kv);
+            assert!(
+                no_copy.iter().zip(&exact).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "hd {hd} n {n}: the switch without a copy changed the bits"
+            );
+            kv.q8_sync(hd, pos0 + n);
+            let got = run(&kv);
+            for t in (0..n).step_by(n.div_ceil(12)) {
+                let one_sel = Sel { rows: &rows[t * stride..], nv: &nv[t..], stride, kp };
+                let mut one = vec![0.0f32; qd];
+                f.run_block(&kv, &q[t * qd..(t + 1) * qd], qd, 1, (pos0 + t) as u32, &mut one, Some(&one_sel));
+                assert!(
+                    one.iter().zip(&got[t * qd..(t + 1) * qd]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "hd {hd} n {n}: token {t} alone differs from the block"
+                );
+            }
+            TEST_Q8.store(false, Ordering::Relaxed);
+            let worst = got.iter().zip(&exact).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let top = exact.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let rms = |x: &mut dyn Iterator<Item = f64>| (x.map(|v| v * v).sum::<f64>() / (n * qd) as f64).sqrt();
+            let err = rms(&mut got.iter().zip(&exact).map(|(a, b)| (*a - *b) as f64));
+            let size = rms(&mut exact.iter().map(|v| *v as f64));
+            assert!(worst > 0.0, "hd {hd} n {n}: the int8 path was not taken");
+            assert!(worst <= 5e-2 * top, "hd {hd} n {n}: worst {worst} of {top}");
+            assert!(err <= 2e-2 * size, "hd {hd} n {n}: rms error {err} of {size}");
+        }
+    }
+
     /// TORC_ATTN_F32's kernels (the page as f32, the scores two positions a pass) give the bits of scores and values:
     /// int8 and int16 caches, every slot count, and whole and partial pages (odd position counts).
     #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
@@ -4222,7 +4832,7 @@ mod tests {
                 let kv = &kvs[r % layers];
                 for kvh in 0..nkv {
                     for c in 0..span {
-                        f.item(kv, qf, qd, 0, n, pos0, kvh, c, 0, group, &parts, c, None, None);
+                        f.item(kv, qf, qd, 0, n, pos0, kvh, c, 0, group, &parts, c, None, None, None);
                     }
                 }
             }

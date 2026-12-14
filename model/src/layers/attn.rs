@@ -83,6 +83,44 @@ pub fn kv_switch() -> Result<Option<KvFmt>> {
     }
 }
 
+/// The numbers a scale covers in TORC_ATTN_Q8's copy (Q8Copy), as in a Q8_0 block.
+pub const Q8_BLOCK: usize = 32;
+
+/// TORC_ATTN_Q8's copy of a sixteen-bit cache (qwen4exp's), for the integer attention of fattn.rs: every key and value
+/// row as int8 with a scale per Q8_BLOCK numbers (the block's largest magnitude / 127, each number rounded to the
+/// nearest step; the scale holds the row's own scale too, so number x scale is the value itself). k and v are laid out
+/// as k16 and v16, and ks / vs hold head_dim / Q8_BLOCK scales a row. The sixteen-bit rows stay the cache: saved
+/// states, the GPU and every other path read those, and this copy is only ever made from them.
+///
+/// It is brought up to date lazily, not by each writer: rows are written in many places (a token, a prompt block's
+/// tasks, the MTP fill, a saved chat's rows, a whole state), and all a writer does is lower `hi`, the position below
+/// which the copy is current, as it lowers gpu_lo. KvCache::q8_sync then converts hi.. just before an attention pass
+/// reads the copy. So there is one place that converts, a row is converted once however it was written, and a writer
+/// that is added later only has to lower hi. Empty until the first pass that reads it (the switch on and a selection
+/// in force), so nothing is allocated otherwise.
+#[derive(Clone, Default)]
+pub struct Q8Copy {
+    pub k: Vec<i8>,
+    pub v: Vec<i8>,
+    pub ks: Vec<f32>,
+    pub vs: Vec<f32>,
+    /// every position below this is current in the copy (0 when there is none)
+    pub hi: usize,
+}
+
+/// One sixteen-bit cache row (its scale `rs`) into Q8Copy's form: Q8_BLOCK numbers at a time, the block's largest
+/// magnitude to 127, ties to even; a block of zeros gets scale 0.
+fn q8_row(src: &[i16], rs: f32, dst: &mut [i8], sc: &mut [f32]) {
+    for ((s, d), o) in src.chunks_exact(Q8_BLOCK).zip(dst.chunks_exact_mut(Q8_BLOCK)).zip(sc.iter_mut()) {
+        let mx = s.iter().fold(0i32, |m, &x| m.max((x as i32).abs()));
+        let inv = if mx > 0 { 127.0 / mx as f32 } else { 0.0 };
+        for (y, &x) in d.iter_mut().zip(s) {
+            *y = (x as f32 * inv).round_ties_even() as i32 as i8;
+        }
+        *o = mx as f32 / 127.0 * rs;
+    }
+}
+
 /// One layer's cache: n_head_kv x n_ctx x head_dim bytes, with a scale per (KV head, position). For qwen4exp (kv_f16)
 /// the numbers are held at sixteen bits in k16 / v16 instead, and k and v are empty; in the f32 format (KvFmt::F32)
 /// in k32 / v32, with every scale 1. With `ring`, position p is kept at slot p % cap (a sliding-window layer that keeps
@@ -115,6 +153,8 @@ pub struct KvCache {
     /// MLA layers (set by share_v_with_k): the cache's V rows are byte-identical to its K rows (the absorbed
     /// latent + rope row is stored once per position), so V lives in the K buffers and reads go through them.
     pub v_eq_k: bool,
+    /// TORC_ATTN_Q8: the int8 copy of a sixteen-bit cache's rows (empty unless the switch is on and in use)
+    pub q8: Q8Copy,
 }
 
 impl KvCache {
@@ -137,7 +177,7 @@ impl KvCache {
 
     /// Writes position `pos`'s key and value rows for KV head `h` (hd numbers each) in the cache's format: int8 and
     /// sixteen bits with a scale a row (quant8 / quant16, as attn_fill_kv), f32 as they are with scale 1. Lowers
-    /// gpu_lo to pos.
+    /// gpu_lo (and q8.hi, as every writer of rows does: Q8Copy) to pos.
     pub fn put_row(&mut self, h: usize, pos: usize, hd: usize, k: &[f32], v: &[f32]) {
         let r = h * self.cap + self.slot(pos);
         let at = r * hd;
@@ -157,6 +197,7 @@ impl KvCache {
             }
         }
         self.gpu_lo = self.gpu_lo.min(pos);
+        self.q8.hi = self.q8.hi.min(pos);
     }
 
     /// The bytes of one row in put_row_bytes: hd numbers in the cache's format (f32: 4 bytes each, and no scale; int8
@@ -207,6 +248,7 @@ impl KvCache {
                     self.k_scale[r] = 1.0;
                 }
                 self.gpu_lo = self.gpu_lo.min(pos);
+                self.q8.hi = self.q8.hi.min(pos);
                 return;
             }
             KvFmt::I16 => {
@@ -231,6 +273,7 @@ impl KvCache {
             self.k_scale[r] = s;
         }
         self.gpu_lo = self.gpu_lo.min(pos);
+        self.q8.hi = self.q8.hi.min(pos);
     }
 
     /// Positions 0..npos as bytes (for Model::layer_states): K and V (int8, or 16 bits for qwen4exp, or f32) head by
@@ -296,6 +339,7 @@ impl KvCache {
             return err(format!("saved state: {npos} positions, this cache holds {cap}"));
         }
         self.gpu_lo = 0;
+        self.q8.hi = 0;
         let mut need = |n: usize| -> Result<Vec<u8>> {
             let r = take(n);
             if r.len() != n {
@@ -426,7 +470,80 @@ impl KvCache {
             ix_sc: Vec::new(),
             gpu_lo: 0,
             v_eq_k: false,
+            q8: Q8Copy::default(),
         }
+    }
+
+    /// Brings TORC_ATTN_Q8's copy (Q8Copy) up to date for the positions below `upto`: makes it if there is none, and
+    /// converts the rows from q8.hi (the first a writer touched since the last call) to upto. Call it after the rows
+    /// are written and before the attention pass that reads the copy (attn_token, attn_block_core). Only a sixteen-bit
+    /// cache that is no ring, keeps its own V rows and has a head in whole blocks gets a copy; any other is left
+    /// without one, and the attention then takes its usual path (q8_ready).
+    pub fn q8_sync(&mut self, hd: usize, upto: usize) {
+        if self.fmt() != KvFmt::I16 || self.ring || self.v_eq_k || hd == 0 || !hd.is_multiple_of(Q8_BLOCK) {
+            return;
+        }
+        let (cap, rows, nb) = (self.cap, self.k_scale.len(), hd / Q8_BLOCK);
+        if upto > cap || self.k16.len() != rows * hd || self.v16.len() != rows * hd || self.v_scale.len() != rows {
+            return;
+        }
+        if self.q8.k.len() != rows * hd || self.q8.ks.len() != rows * nb {
+            // zeroed memory from the system: a page of it costs nothing until a row is written there
+            self.q8 = Q8Copy {
+                k: vec![0; rows * hd],
+                v: vec![0; rows * hd],
+                ks: vec![0.0; rows * nb],
+                vs: vec![0.0; rows * nb],
+                hi: 0,
+            };
+        }
+        let start = self.q8.hi;
+        if start >= upto {
+            return;
+        }
+        let nh = rows / cap;
+        let (k16, v16, ksc, vsc) = (&self.k16, &self.v16, &self.k_scale, &self.v_scale);
+        let (kp, vp) = (SyncPtr::new(&mut self.q8.k[..]), SyncPtr::new(&mut self.q8.v[..]));
+        let (ksp, vsp) = (SyncPtr::new(&mut self.q8.ks[..]), SyncPtr::new(&mut self.q8.vs[..]));
+        // sixteen positions a task (every KV head's rows of each)
+        const STEP: usize = 16;
+        let task = |c: usize| {
+            for p in start + c * STEP..(start + (c + 1) * STEP).min(upto) {
+                for h in 0..nh {
+                    let r = h * cap + p;
+                    // SAFETY: position p's rows of the copy are inside it (p < upto <= cap, sizes checked above) and
+                    // belong to this task alone
+                    unsafe {
+                        q8_row(&k16[r * hd..(r + 1) * hd], ksc[r], kp.slice(r * hd, hd), ksp.slice(r * nb, nb));
+                        q8_row(&v16[r * hd..(r + 1) * hd], vsc[r], vp.slice(r * hd, hd), vsp.slice(r * nb, nb));
+                    }
+                }
+            }
+        };
+        let tasks = (upto - start).div_ceil(STEP);
+        // a decode token's row or two inline; a backlog (a prompt block, a restored chat) on the pool
+        if tasks >= 4 && !crate::pool::in_job() {
+            crate::pool::par_for_dynamic(tasks, &task);
+        } else {
+            for c in 0..tasks {
+                task(c);
+            }
+        }
+        self.q8.hi = upto;
+    }
+
+    /// Whether TORC_ATTN_Q8's copy is there for a head of `hd` and current for every position below `upto`.
+    pub fn q8_ready(&self, hd: usize, upto: usize) -> bool {
+        let rows = self.k_scale.len();
+        hd > 0
+            && hd.is_multiple_of(Q8_BLOCK)
+            && !self.q8.k.is_empty()
+            && self.q8.k.len() == rows * hd
+            && self.q8.v.len() == rows * hd
+            && self.q8.ks.len() == rows * (hd / Q8_BLOCK)
+            && self.q8.vs.len() == self.q8.ks.len()
+            && self.q8.k.len() == self.k16.len()
+            && self.q8.hi >= upto
     }
 
     /// MLA: free the duplicate V rows and route V reads to K. Writer sides must guard their V writes on v_eq_k.
@@ -435,6 +552,7 @@ impl KvCache {
         self.v = Vec::new();
         self.v16 = Vec::new();
         self.v_scale = Vec::new();
+        self.q8 = Q8Copy::default();
     }
 
     /// the value-side readers: the shared K buffers when V is aliased
@@ -561,6 +679,10 @@ pub fn attn_token(
     );
     let (mut q, mut gate, mut att) = (buf("attn.q", qd), buf("attn.gate", qd), buf("attn.att", qd));
     attn_prep(h, ly, kv, pos, cs, sn, &big, &mut kk, &vv, &mut q, &mut gate);
+    // TORC_ATTN_Q8, a token with a selection: the int8 copy of its rows, as attn_block_core
+    if kv.qsa && crate::fattn::q8_on() {
+        kv.q8_sync(hd, pos as usize + 1);
+    }
     let t = std::time::Instant::now();
     eng.f.run_block(kv, &q, qd, 1, pos, &mut att, select_of(kv, 0).as_ref());
     ATTN_NS[CORE1].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -713,6 +835,7 @@ pub fn attn_fill_kv(
     let tp = std::time::Instant::now();
     let half = (h.n_rot / 2) as usize;
     kv.gpu_lo = kv.gpu_lo.min(pos0 as usize);
+    kv.q8.hi = kv.q8.hi.min(pos0 as usize);
     let (cap, fmt) = (kv.cap, kv.fmt());
     let (kp, vp) = (SyncPtr::new(&mut kv.k[..]), SyncPtr::new(&mut kv.v[..]));
     let (k16p, v16p) = (SyncPtr::new(&mut kv.k16[..]), SyncPtr::new(&mut kv.v16[..]));
@@ -773,6 +896,7 @@ fn attn_block_core(
     // and its cache row (position pos0 + t) is written by no other token, so the bits are those of the sequential loop
     let tp = std::time::Instant::now();
     kv.gpu_lo = kv.gpu_lo.min(pos0 as usize);
+    kv.q8.hi = kv.q8.hi.min(pos0 as usize);
     let (cap, fmt) = (kv.cap, kv.fmt());
     let (kp, vp) = (SyncPtr::new(&mut kv.k[..]), SyncPtr::new(&mut kv.v[..]));
     let (k16p, v16p) = (SyncPtr::new(&mut kv.k16[..]), SyncPtr::new(&mut kv.v16[..]));
@@ -822,6 +946,11 @@ fn attn_block_core(
             }
         }
     });
+    // TORC_ATTN_Q8, a block with a selection: the int8 copy of the rows written above (and of any written since the
+    // last pass that read it), before the attention reads it
+    if kv.qsa && crate::fattn::q8_on() {
+        kv.q8_sync(hd, pos0 as usize + n);
+    }
     ATTN_NS[PREP].fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let t = std::time::Instant::now();
     // the GPU tier (gpu feature, TORC_GPU_ATTN=1) runs the block when it covers it, sharing the tokens with the CPU.
@@ -1320,6 +1449,7 @@ mod kv_bytes_tests {
             ix_sc: Vec::new(),
             gpu_lo: 0,
             v_eq_k: false,
+            q8: Default::default(),
         }
     }
 
@@ -1402,6 +1532,69 @@ mod kv_bytes_tests {
         let pools = npos / 4 * dim;
         assert_eq!(a.ix_pk[..pools], z.ix_pk[..pools]);
         assert!(z.ix_pk[pools..].iter().all(|&v| v == 0.0));
+    }
+
+    /// TORC_ATTN_Q8's copy (Q8Copy): each number within half a step of its sixteen-bit one, and current again after
+    /// every writer (a row put, a saved row set, a whole state set) once q8_sync has run: the same copy a cache
+    /// holding those rows makes from nothing.
+    #[test]
+    fn q8_copy_follows_the_writers() {
+        let (nh, cap, hd) = (2usize, 24usize, 64usize);
+        let nb = hd / super::Q8_BLOCK;
+        let fresh = |c: &KvCache| {
+            let mut f = c.clone();
+            f.q8 = Default::default();
+            f.q8_sync(hd, cap);
+            f.q8
+        };
+        let same = |c: &KvCache| {
+            let f = fresh(c);
+            c.q8.hi == cap && c.q8.k == f.k && c.q8.v == f.v && c.q8.ks == f.ks && c.q8.vs == f.vs
+        };
+        let mut a = cache(true, nh, cap, hd, 0);
+        assert!(!a.q8_ready(hd, 1) && a.q8.k.is_empty());
+        a.q8_sync(hd, cap);
+        assert!(a.q8_ready(hd, cap) && a.q8.hi == cap);
+        for r in 0..nh * cap {
+            for i in 0..hd {
+                let (sk, sv) = (a.q8.ks[r * nb + i / 32], a.q8.vs[r * nb + i / 32]);
+                let (k, v) = (a.k16[r * hd + i] as f32 * a.k_scale[r], a.v16[r * hd + i] as f32 * a.v_scale[r]);
+                let (k8, v8) = (a.q8.k[r * hd + i] as f32 * sk, a.q8.v[r * hd + i] as f32 * sv);
+                assert!((k - k8).abs() <= 0.501 * sk + 1e-6 * k.abs(), "key row {r} number {i}: {k8} for {k}");
+                assert!((v - v8).abs() <= 0.501 * sv + 1e-6 * v.abs(), "value row {r} number {i}: {v8} for {v}");
+            }
+        }
+        // a row put: its position is marked, and the next sync brings the copy back
+        let kf: Vec<f32> = (0..hd).map(|i| (i as f32 - 20.0) * 0.37).collect();
+        let vf: Vec<f32> = (0..hd).map(|i| ((i * 7) % 13) as f32 - 6.0).collect();
+        a.put_row(1, 5, hd, &kf, &vf);
+        assert!(a.q8.hi == 5 && a.q8_ready(hd, 5) && !a.q8_ready(hd, 6));
+        assert!(!same(&a));
+        a.q8_sync(hd, cap);
+        assert!(same(&a));
+        // a saved row set (key and value rows of other positions put at position 9)
+        let (mut bk, mut bv) = (Vec::new(), Vec::new());
+        a.put_row_bytes(0, 3, hd, false, &mut bk);
+        a.put_row_bytes(0, 4, hd, true, &mut bv);
+        a.set_row_bytes(1, 9, hd, false, &bk);
+        a.set_row_bytes(1, 9, hd, true, &bv);
+        assert_eq!(a.q8.hi, 9);
+        a.q8_sync(hd, cap);
+        assert!(same(&a));
+        // a whole state set into a cache whose copy was made from other rows
+        let mut z = cache(true, nh, cap, hd, 0);
+        z.k16.iter_mut().for_each(|x| *x = x.wrapping_mul(3));
+        z.q8_sync(hd, cap);
+        let mut b = Vec::new();
+        a.put_bytes(hd, cap, &mut b);
+        let (mut take, _) = reader(&b);
+        z.set_bytes(hd, cap, &mut take).unwrap();
+        assert_eq!(z.q8.hi, 0);
+        z.q8_sync(hd, cap);
+        assert!(z.q8.k == a.q8.k && z.q8.v == a.q8.v && z.q8.ks == a.q8.ks && z.q8.vs == a.q8.vs);
+        // a slot's copy of the cache carries the int8 rows with it
+        let c = a.clone();
+        assert!(c.q8_ready(hd, cap) && c.q8.k == a.q8.k && c.q8.vs == a.q8.vs);
     }
 
     #[test]

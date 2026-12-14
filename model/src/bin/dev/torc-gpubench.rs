@@ -61,6 +61,7 @@ fn run() {
         ix_sc: vec![],
         gpu_lo: 0,
         v_eq_k: false,
+        q8: Default::default(),
     };
     let mut kv = kv;
     let f = Fattn::new(nh, nkv, hd, None, window);

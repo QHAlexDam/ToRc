@@ -173,7 +173,7 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_DUMP` | diagnostic | a folder: each layer's state written there as `<layer>.f32`, to compare with a reference |
 | `TORC_TRACE_ROUTES` | diagnostic | `1`: each token's best six experts with their router logits |
 | `TORC_DUMP_ROUTER` | diagnostic | a folder: each layer's router logits for a block written there as `router<layer>.f32` (rows of tokens), to compare expert choices with a reference |
-| `TORC_ROUTER_F32` | diagnostic | `1`: router logits from an f32 copy of the router, a test of the fp16 copy's rounding (changes the bits) |
+| `TORC_ROUTER_F32` | development | `1`: router logits from an f32 copy of the router, in place of the fp16 copy's sums (qwen4exp: f64 sums); faster, changes the bits (checked by KL) |
 | `TORC_BENCH_NT`, `TORC_BENCH_OFF` | diagnostic | the kernel benches in `kernels/tests`: threads, and the first CPU they are pinned from |
 | `TORC_METRICS` | diagnostic | server per-request timings |
 | `TORC_ROUTES`, `TORC_NPU_PROFILE_OUT` | diagnostic | write every call's expert routes; write a usage file of expert counts |

@@ -1187,14 +1187,20 @@ fn router_f32() -> bool {
     *R
 }
 
-/// The logits of n tokens from the f32 router (TORC_ROUTER_F32), over the fp16 ones, one item per token.
+/// The logits of n tokens from the f32 router (TORC_ROUTER_F32), in place of the fp16 ones: one item per tile of up to
+/// 16 tokens, each router row read once for the tile (it stays in L1 while the tile's tokens pass). Each logit is the
+/// same dot_f32 call whatever the tile, so the bits do not depend on the block.
 fn logits_f32(ly: &MoeLayer, xn: &[f32], dm: usize, ne: usize, n: usize, logits: &mut [f32]) {
+    const TILE: usize = 16;
     let lp = SyncPtr::new(logits);
-    pool::par_for(n, &|t| {
-        // SAFETY: item t owns token t's logits
-        let row = unsafe { lp.slice(t * ne, ne) };
-        for (e, v) in row.iter_mut().enumerate() {
-            *v = kops::dot_f32(&ly.router32[e * dm..(e + 1) * dm], &xn[t * dm..(t + 1) * dm]);
+    pool::par_for_dynamic(n.div_ceil(TILE), &|c| {
+        let (a, b) = (c * TILE, ((c + 1) * TILE).min(n));
+        for e in 0..ne {
+            let row = &ly.router32[e * dm..(e + 1) * dm];
+            for t in a..b {
+                // SAFETY: tile c owns its tokens' logits
+                unsafe { *lp.at(t * ne + e) = kops::dot_f32(row, &xn[t * dm..(t + 1) * dm]) };
+            }
         }
     });
 }
@@ -1740,7 +1746,7 @@ fn moe_tokens_inner(
     // the core's cache while the rows stream past (going by rows, every row would re-read all n tokens' activations).
     // Each logit is the same dot_router_n / dot_router call, so the bits are the same
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    if !ly.hc && n >= 32 {
+    if !ly.hc && n >= 32 && ly.router32.is_empty() {
         let threads = pool::get().threads.max(1);
         let tile = (n.div_ceil(2 * threads).div_ceil(4) * 4).clamp(4, 64);
         let lp = SyncPtr::new(&mut logits);
@@ -1768,7 +1774,8 @@ fn moe_tokens_inner(
     let by_rows = ly.hc || n < 32;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let by_rows = true;
-    if by_rows {
+    // TORC_ROUTER_F32=1: the logits come from the f32 router alone (logits_f32), so the fp16 / f64 sums are skipped
+    if by_rows && ly.router32.is_empty() {
         let lp = SyncPtr::new(&mut logits);
         pool::par_for(ne.div_ceil(8), &|i| {
             for e in i * 8..(i * 8 + 8).min(ne) {

@@ -45,8 +45,8 @@ mod imp {
 
     /// The products put on the NPU, per layer: the dense set, without the router (it is added for qwen4exp, see
     /// moe::npu_router; elsewhere the routing stays exactly the CPU path's). (gemma4: its dense branch, ffn_gate /
-    /// ffn_up / ffn_down, applied one product at a time, with GELU on the CPU). qwen4exp's hyper-connection mixers: each mixer's down and up products (hc.rs
-    /// hc_mix asks for them on a prompt block; the tiny inject stays on the CPU)
+    /// ffn_up / ffn_down, applied one product at a time, with GELU on the CPU). qwen4exp's hyper-connection mixers:
+    /// each mixer's down, up and inject products (hc.rs hc_mix asks for them on a prompt block)
     const DENSE: [&str; 21] = [
         // qwen4exp's n-gram layer projections (hc.rs Ngram::apply; one layer has them)
         "ple_key.weight",

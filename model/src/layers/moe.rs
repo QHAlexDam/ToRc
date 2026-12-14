@@ -1187,10 +1187,14 @@ fn router_f32() -> bool {
     *R
 }
 
-/// TORC_NPU_ROUTER=1: the NPU tier holds the routers too and gives a prompt block's router logits (moe_tokens_inner).
-pub fn npu_router() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_NPU_ROUTER"));
-    *ON
+/// Whether the NPU tier holds the routers too and gives a prompt block's router logits (moe_tokens_inner). For
+/// qwen4exp (hc) it does unless TORC_NPU_ROUTER=0: 5.7% more reading on a 13K prompt (Qwen4 GSQ, Snapdragon X), with
+/// the routing no longer the CPU path's at near ties (the top token moved on 11% of a hard text's rows, perplexity 9.16
+/// against 9.22). The other models were not measured: for them only with TORC_NPU_ROUTER=1.
+pub fn npu_router(hc: bool) -> bool {
+    static SET: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| crate::switches::get("TORC_NPU_ROUTER").map(|v| v != "0"));
+    SET.unwrap_or(hc)
 }
 
 /// The logits of n tokens from the f32 router (TORC_ROUTER_F32), in place of the fp16 ones: one item per tile of up to
@@ -1751,13 +1755,13 @@ fn moe_tokens_inner(
     // a long block (not qwen4exp): tiles of tokens, each tile against every row, so that a tile's activations stay in
     // the core's cache while the rows stream past (going by rows, every row would re-read all n tokens' activations).
     // Each logit is the same dot_router_n / dot_router call, so the bits are the same
-    // TORC_NPU_ROUTER=1 (with TORC_NPU): a prompt block's router logits from the NPU, which holds the router with the
-    // dense set then (tiers/npu.rs). The routing is then no longer the CPU path's at near ties (checked by KL); off by
-    // default. False when the NPU does not take the block: the CPU paths below run as before
+    // with TORC_NPU (qwen4exp, or TORC_NPU_ROUTER=1; see npu_router): a prompt block's router logits from the NPU,
+    // which holds the router with the dense set (tiers/npu.rs). The routing is then no longer the CPU path's at near
+    // ties. False when the NPU does not take the block: the CPU paths below run as before
     let npu_router = n >= 32
         && gpu.is_none()
         && ly.router32.is_empty()
-        && npu_router()
+        && npu_router(ly.hc)
         && w.tensor(&format!("blk.{}.ffn_gate_inp.weight", ly.layer)).is_some_and(|t| {
             let mut jobs = [(Mat::of(&t), &mut logits[..n * ne])];
             crate::npu::apply(&mut jobs, xn, n)

@@ -5,7 +5,8 @@
 //! at least TORC_NPU_MIN_N tokens (default 32). The shared expert is started there by moe_tokens ([`begin_ffns`]) and
 //! runs while the CPU computes the routed experts. With TORC_NPU_PROFILE (an expert-use profile), the TORC_NPU_HOT most
 //! used routed experts of each layer are uploaded too, and moe_tokens starts their tokens there in the same graph as
-//! the shared expert. The router stays on the CPU, so the routing is exactly the CPU path's. Everything else, and every
+//! the shared expert. qwen4exp's routers go to the NPU too (TORC_NPU_ROUTER=0 keeps them on the CPU, with the CPU
+//! path's routing; the other models' stay there unless TORC_NPU_ROUTER=1). Everything else, and every
 //! block below the minimum (decode, MTP verification), stays on the CPU path, which is unchanged: with the tier off,
 //! the output is byte-identical to the CPU engine. With it on, the prompt's products are the NPU's (on f32 activations,
 //! which are closer to an f64 product than the CPU's Q8 ones: see npucheck), so the result is checked by tolerance
@@ -42,9 +43,9 @@ mod imp {
 
     static TIER: OnceLock<Mutex<Tier>> = OnceLock::new();
 
-    /// The products put on the NPU, per layer: the dense set minus the router, which stays on the CPU so that the
-    /// routing is exactly the CPU path's. (gemma4: its dense branch, ffn_gate / ffn_up / ffn_down, applied one product
-    /// at a time, with GELU on the CPU). qwen4exp's hyper-connection mixers: each mixer's down and up products (hc.rs
+    /// The products put on the NPU, per layer: the dense set, without the router (it is added for qwen4exp, see
+    /// moe::npu_router; elsewhere the routing stays exactly the CPU path's). (gemma4: its dense branch, ffn_gate /
+    /// ffn_up / ffn_down, applied one product at a time, with GELU on the CPU). qwen4exp's hyper-connection mixers: each mixer's down and up products (hc.rs
     /// hc_mix asks for them on a prompt block; the tiny inject stays on the CPU)
     const DENSE: [&str; 19] = [
         // qwen4exp's n-gram layer projections (hc.rs Ngram::apply; one layer has them)
@@ -323,8 +324,9 @@ mod imp {
         // Q8_0 copies of matrices the NPU cannot take as they are, kept until the upload
         let mut conv: Vec<Vec<u8>> = Vec::new();
         for l in own.clone() {
-            // TORC_NPU_ROUTER=1: the routers go up with the dense set (moe.rs asks for a prompt block's logits)
-            let router = crate::moe::npu_router().then_some("ffn_gate_inp.weight");
+            // qwen4exp's routers go up with the dense set (moe.rs asks for a prompt block's logits; see
+            // moe::npu_router for TORC_NPU_ROUTER)
+            let router = crate::moe::npu_router(crate::tune::arch() == "qwen4exp").then_some("ffn_gate_inp.weight");
             for name in DENSE.into_iter().chain(router) {
                 if let Some(t) = w.tensor(&format!("blk.{l}.{name}")) {
                     let (cols, rows) = t.shape();

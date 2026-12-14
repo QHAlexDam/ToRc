@@ -83,6 +83,68 @@ pub use platform::npu::ggml;
 #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
 pub use platform::npu::split as npu;
 
+/// One token of the gated delta rule with the state held as sigma x S' (TORC_REC_SIGMA; the idea is abliter8's
+/// Qwen4Snap35B, IP-549 step 13, MIT): a token's decay alpha only changes sigma, so a row costs one pass of a load, one
+/// fused multiply-add for the previous token's update, two for this token's products and a store, where the plain
+/// step (delta_rule_f32) makes two passes. For each of rows = v.len() rows j: x = S'_j + cp[j] kp (the previous token's
+/// pending update; cp is zero for none), times `fold` when it is not 1 (sigma folded into S', so sigma restarts at 1),
+/// stored; then with ak = x . k and aq = x . q: d = (v[j] - sigma ak) beta, c[j] = d / sigma (this token's pending
+/// update) and o[j] = (sigma aq + d kq) q_scale, kq = k . q. The state is read from src when one is given. Plain Rust;
+/// on ARM64 the NEON kernel below. Not bit-identical to delta_rule_f32 (rounding level): checked by KL.
+#[allow(clippy::too_many_arguments)]
+pub fn delta_rule_f32_sigma(
+    src: Option<&[f32]>,
+    state: &mut [f32],
+    kp: &[f32],
+    cp: &[f32],
+    fold: f32,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    beta: f32,
+    sigma: f32,
+    kq: f32,
+    q_scale: f32,
+    o: &mut [f32],
+    c: &mut [f32],
+    dim: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    if dim.is_multiple_of(16) {
+        neon::delta_rule_f32_sigma(src, state, kp, cp, fold, q, k, v, beta, sigma, kq, q_scale, o, c, dim);
+        return;
+    }
+    for j in 0..v.len() {
+        let r = &mut state[j * dim..(j + 1) * dim];
+        if let Some(s) = src {
+            r.copy_from_slice(&s[j * dim..(j + 1) * dim]);
+        }
+        let (mut ak, mut aq) = (0.0f32, 0.0f32);
+        for p in 0..dim {
+            let mut x = cp[j].mul_add(kp[p], r[p]);
+            if fold != 1.0 {
+                x *= fold;
+            }
+            r[p] = x;
+            ak = x.mul_add(k[p], ak);
+            aq = x.mul_add(q[p], aq);
+        }
+        let d = (v[j] - sigma * ak) * beta;
+        c[j] = d / sigma;
+        o[j] = sigma.mul_add(aq, d * kq) * q_scale;
+    }
+}
+
+/// The end of a block in delta_rule_f32_sigma's form: each row's pending update, then sigma folded in, so the state is
+/// the plain S again.
+pub fn delta_rule_f32_sigma_end(state: &mut [f32], kp: &[f32], cp: &[f32], sigma: f32, dim: usize) {
+    for (j, r) in state.chunks_exact_mut(dim).take(cp.len()).enumerate() {
+        for p in 0..dim {
+            r[p] = cp[j].mul_add(kp[p], r[p]) * sigma;
+        }
+    }
+}
+
 /// One step of the gated DeltaNet recurrence over rows = v.len() rows of an f32 state (qwen4exp's), in the NEON
 /// kernel's lane order. For each row, 16 elements are handled per step in four 4-lane accumulators (lane l holds
 /// elements i + 4l to i + 4l + 3, and an 8-element tail uses l = 0 and 1): r = r * alpha, then a[l] = fma(r, k, a[l]).
@@ -1518,6 +1580,71 @@ mod gdn_bench {
                 dt / chunks * 1e6,
                 dt
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod sigma_tests {
+    /// delta_rule_f32_sigma over a block (with folds forced by small decays) against the plain step token by token:
+    /// the same state and outputs to rounding.
+    #[test]
+    fn sigma_matches_plain() {
+        let (dim, rows, n) = (128usize, 8usize, 40usize);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let unit = |v: Vec<f32>| {
+            let n2 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.into_iter().map(|x| x / n2).collect::<Vec<f32>>()
+        };
+        let init: Vec<f32> = (0..rows * dim).map(|_| rnd()).collect();
+        let toks: Vec<(Vec<f32>, Vec<f32>, Vec<f32>, f32, f32)> = (0..n)
+            .map(|t| {
+                let q = unit((0..dim).map(|_| rnd()).collect());
+                let k = unit((0..dim).map(|_| rnd()).collect());
+                let v: Vec<f32> = (0..rows).map(|_| rnd()).collect();
+                // decays near 1, and some tiny ones to force folds
+                let a = if t % 9 == 4 { 1e-4 } else { 0.9 + 0.1 * (rnd() + 0.5) };
+                (q, k, v, a, 0.5 + rnd())
+            })
+            .collect();
+        let scale = 1.0 / (dim as f32).sqrt();
+        let mut plain = init.clone();
+        let mut op = vec![vec![0f32; rows]; n];
+        for (t, (q, k, v, a, b)) in toks.iter().enumerate() {
+            super::delta_rule_f32(None, &mut plain, q, k, v, *a, *b, scale, &mut op[t], dim);
+        }
+        let mut sg = vec![0f32; rows * dim];
+        let mut os = vec![vec![0f32; rows]; n];
+        let (mut cp, mut cn) = (vec![0f32; rows], vec![0f32; rows]);
+        let mut sigma = 1.0f32;
+        let mut kp = toks[0].1.clone();
+        for (t, (q, k, v, a, b)) in toks.iter().enumerate() {
+            let s1 = sigma * a;
+            let (fold, sn) = if s1 < 1e-6 { (s1, 1.0) } else { (1.0, s1) };
+            let kq: f32 = k.iter().zip(q).map(|(x, y)| x * y).sum();
+            let src = if t == 0 { Some(&init[..]) } else { None };
+            super::delta_rule_f32_sigma(
+                src, &mut sg, &kp, &cp, fold, q, k, v, *b, sn, kq, scale, &mut os[t], &mut cn, dim,
+            );
+            std::mem::swap(&mut cp, &mut cn);
+            sigma = sn;
+            kp = k.clone();
+        }
+        super::delta_rule_f32_sigma_end(&mut sg, &kp, &cp, sigma, dim);
+        let close = |x: f32, y: f32| (x - y).abs() <= 2e-4 * (1.0 + x.abs().max(y.abs()));
+        for t in 0..n {
+            for j in 0..rows {
+                assert!(close(op[t][j], os[t][j]), "token {t} row {j}: {} v {}", op[t][j], os[t][j]);
+            }
+        }
+        for (x, y) in plain.iter().zip(&sg) {
+            assert!(close(*x, *y), "state {x} v {y}");
         }
     }
 }

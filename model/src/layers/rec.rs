@@ -962,6 +962,51 @@ fn rec_core(
                 t0 += chunk;
             }
         }
+        // TORC_REC_SIGMA=1 (qwen4exp's f32 state, blocks of 2+ tokens): the state held as sigma x S' across the
+        // block (kernels::delta_rule_f32_sigma: one pass a token where the plain step makes two), back to the plain S
+        // at the block's end. Rounding-level change, checked by KL; off by default, the plain path below unchanged
+        static SIGMA: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_REC_SIGMA"));
+        if f32s && *SIGMA && n >= 2 && !ly.kda {
+            // SAFETY: as below (4-aligned, rows * ds f32s; the base, when given, is the state's twin)
+            let m32 = unsafe { std::slice::from_raw_parts_mut(m.as_mut_ptr() as *mut f32, rows * ds) };
+            let s32 = src_rows.map(|s| unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, rows * ds) });
+            let (mut cp, mut cn) = (vec![0f32; rows], vec![0f32; rows]);
+            let mut sigma = 1.0f32;
+            let mut kp: &[f32] = &cv[kd + kh * ds..kd + (kh + 1) * ds];
+            for t in 0..n {
+                let row = &cv[t * cc..(t + 1) * cc];
+                let (q, k) = (&row[kh * ds..(kh + 1) * ds], &row[kd + kh * ds..kd + (kh + 1) * ds]);
+                let v = &row[2 * kd + vh * ds + r0..][..rows];
+                let o = unsafe { ap.slice(t * d_inner + vh * ds + r0, rows) };
+                // a decay that would take sigma below 1e-6 is folded into S' this token, and sigma restarts at 1
+                let s1 = sigma * alpha[t * nv + vh];
+                let (fold, sg) = if s1 < 1e-6 { (s1, 1.0) } else { (1.0, s1) };
+                let kq: f32 = k.iter().zip(q).map(|(a, b)| a * b).sum();
+                let src = if t == 0 { s32 } else { None };
+                kernels::delta_rule_f32_sigma(
+                    src,
+                    m32,
+                    kp,
+                    &cp,
+                    fold,
+                    q,
+                    k,
+                    v,
+                    beta[t * nv + vh],
+                    sg,
+                    kq,
+                    scale,
+                    o,
+                    &mut cn,
+                    ds,
+                );
+                std::mem::swap(&mut cp, &mut cn);
+                sigma = sg;
+                kp = k;
+            }
+            kernels::delta_rule_f32_sigma_end(m32, kp, &cp, sigma, ds);
+            t0 = n;
+        }
         for t in t0..n {
             let row = &cv[t * cc..(t + 1) * cc];
             let (q, k) = (&row[kh * ds..(kh + 1) * ds], &row[kd + kh * ds..kd + (kh + 1) * ds]);

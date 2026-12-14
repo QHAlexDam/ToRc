@@ -534,12 +534,25 @@ mod fast {
         qs: [&[f32]; NS],
         sc: &mut [f32],
     ) {
+        assert!(kv.k16.is_empty() && kv.k.len() >= (base + nt) * hd);
+        scores_rows(&kv.k[base * hd..(base + nt) * hd], &kv.k_scale[base..base + nt], nt, hd, scale, qs, sc)
+    }
+
+    /// scores over nt int8 key rows k (hd each) with their scales ks: a page's run, or the gather's list of picked
+    /// rows (Fattn::item). A row's score is its own integer sum, so the bits do not depend on which rows come with it.
+    pub(super) fn scores_rows<const NS: usize>(
+        k: &[i8],
+        ks: &[f32],
+        nt: usize,
+        hd: usize,
+        scale: f32,
+        qs: [&[f32]; NS],
+        sc: &mut [f32],
+    ) {
         assert!(sc.len() >= NS * PAGE && nt <= PAGE && hd <= HD_MAX && hd.is_multiple_of(16));
-        assert!(kv.k16.is_empty() && kv.k.len() >= (base + nt) * hd && qs.iter().all(|q| q.len() >= hd));
+        assert!(k.len() >= nt * hd && ks.len() >= nt && qs.iter().all(|q| q.len() >= hd));
         let mut qi = [[0i16; HD_MAX]; NS];
         let step: [f32; NS] = std::array::from_fn(|s| quantize(&qs[s][..hd], &mut qi[s][..hd]));
-        let ks = &kv.k_scale[base..base + nt];
-        let k = &kv.k[base * hd..(base + nt) * hd];
         let put = |t: usize, sums: [i32; NS], sc: &mut [f32]| {
             for s in 0..NS {
                 sc[s * PAGE + t] = ((sums[s] as f32 * step[s]) * scale) * ks[t];
@@ -995,7 +1008,6 @@ impl Fattn {
             && ex.is_none()
             && kv.k16.is_empty()
             && kv.k32.is_empty()
-            && !(fast_on() && fast_fits(kv, hd))
             && gather_on()
             && gather_block_on()
             && list_on()
@@ -1426,13 +1438,13 @@ impl Fattn {
             // TORC_ATTN_FAST=1 scores here as it does over whole pages, so a token gets the same bits alone or in a
             // block
             let fast = fast_on() && fast_fits(kv, hd);
-            // ARM, the exact scores over an int8 cache with no extras and no window: each token's visible positions of
-            // the page are copied into one list and go through the kernels once (scores, weights, values), not a call
-            // a run. A position's score is its own row's dot, the weights' lanes are the positions' offsets mod 8 added
-            // in position order (a masked position weighs +0, which adds nothing), and the values chain the positions in
-            // position order: the same bits. TORC_QSA_LIST=0 keeps the runs
+            // ARM, an int8 cache with no extras and no window: each token's visible positions of the page are copied
+            // into one list and go through the kernels once (scores, weights, values), not a call a run. A position's
+            // score is its own row's dot (exact, or TORC_ATTN_FAST's integer sum), the weights' lanes are the
+            // positions' offsets mod 8 added in position order (a masked position weighs +0, which adds nothing), and
+            // the values chain the positions in position order: the same bits. TORC_QSA_LIST=0 keeps the runs
             #[cfg(target_arch = "aarch64")]
-            if !fast && ex.is_none() && self.window == 0 && kv.k16.is_empty() && kv.k32.is_empty() && list_on() {
+            if ex.is_none() && self.window == 0 && kv.k16.is_empty() && kv.k32.is_empty() && list_on() {
                 let mut at = crate::scratch::buf::<u16>("fattn.gat", PAGE);
                 let mut kc = crate::scratch::buf::<i8>("fattn.gk", PAGE * hd);
                 let mut vc = crate::scratch::buf::<i8>("fattn.gv", PAGE * hd);
@@ -1478,15 +1490,12 @@ impl Fattn {
                         let step = batch(ts1 - s0);
                         macro_rules! list {
                             ($ns:literal) => {{
-                                neon::scores_list::<$ns>(
-                                    &kc,
-                                    &ksc,
-                                    cnt,
-                                    hd,
-                                    self.scale,
-                                    std::array::from_fn(|k| qrow(s0 + k)),
-                                    &mut sc,
-                                );
+                                let qs = std::array::from_fn(|k| qrow(s0 + k));
+                                if fast {
+                                    fast::scores_rows::<$ns>(&kc, &ksc, cnt, hd, self.scale, qs, &mut sc);
+                                } else {
+                                    neon::scores_list::<$ns>(&kc, &ksc, cnt, hd, self.scale, qs, &mut sc);
+                                }
                                 for k in 0..$ns {
                                     let (j, g) = slot(s0 + k);
                                     let (m, l) = neon::weights_list(&mut sc[k * PAGE..(k + 1) * PAGE], &at[..cnt], vs_page);

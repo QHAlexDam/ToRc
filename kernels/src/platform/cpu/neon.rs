@@ -4231,63 +4231,79 @@ pub fn delta_rule_f32(
     let rr = rows / R * R;
     // SAFETY: NEON is baseline on aarch64, and every access is inside the asserted lengths
     unsafe {
-        let alpha_v = vdupq_n_f32(alpha);
-        let (kp, qp) = (k.as_ptr(), q.as_ptr());
         let mp = state.as_mut_ptr();
         let sp: *const f32 = src.map_or(mp as *const f32, |s| s.as_ptr());
         let mut j0 = 0;
+        // the group size is a constant in each call of f32_rows, so its accumulators stay in registers (a group size
+        // known only at run time kept them on the stack: about 3x slower, 14 Dec 2026). The same operations per row
+        while j0 < rr {
+            f32_rows::<R>(sp, mp, k.as_ptr(), q.as_ptr(), v, o, j0, alpha, beta, q_scale, dim);
+            j0 += R;
+        }
         while j0 < rows {
-            let n = if j0 < rr { R } else { 1 };
-            let mut a = [[vdupq_n_f32(0.0); 4]; R];
-            for i in (0..dim).step_by(16) {
-                let kv = [
-                    vld1q_f32(kp.add(i)),
-                    vld1q_f32(kp.add(i + 4)),
-                    vld1q_f32(kp.add(i + 8)),
-                    vld1q_f32(kp.add(i + 12)),
-                ];
-                for t in 0..n {
-                    let (rs, rw) = (sp.add((j0 + t) * dim + i), mp.add((j0 + t) * dim + i));
-                    for l in 0..4 {
-                        let x = vmulq_f32(vld1q_f32(rs.add(4 * l)), alpha_v);
-                        vst1q_f32(rw.add(4 * l), x);
-                        a[t][l] = vfmaq_f32(a[t][l], x, kv[l]);
-                    }
+            f32_rows::<1>(sp, mp, k.as_ptr(), q.as_ptr(), v, o, j0, alpha, beta, q_scale, dim);
+            j0 += 1;
+        }
+    }
+}
+
+/// delta_rule_f32's rows j0..j0 + N.
+///
+/// # Safety
+/// As delta_rule_f32 asserts: the rows are inside sp and mp, and k and q hold dim floats.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn f32_rows<const N: usize>(
+    sp: *const f32,
+    mp: *mut f32,
+    kp: *const f32,
+    qp: *const f32,
+    v: &[f32],
+    o: &mut [f32],
+    j0: usize,
+    alpha: f32,
+    beta: f32,
+    q_scale: f32,
+    dim: usize,
+) {
+    unsafe {
+        let alpha_v = vdupq_n_f32(alpha);
+        let mut a = [[vdupq_n_f32(0.0); 4]; N];
+        for i in (0..dim).step_by(16) {
+            let kv =
+                [vld1q_f32(kp.add(i)), vld1q_f32(kp.add(i + 4)), vld1q_f32(kp.add(i + 8)), vld1q_f32(kp.add(i + 12))];
+            for t in 0..N {
+                let (rs, rw) = (sp.add((j0 + t) * dim + i), mp.add((j0 + t) * dim + i));
+                for l in 0..4 {
+                    let x = vmulq_f32(vld1q_f32(rs.add(4 * l)), alpha_v);
+                    vst1q_f32(rw.add(4 * l), x);
+                    a[t][l] = vfmaq_f32(a[t][l], x, kv[l]);
                 }
             }
-            let mut delta = [vdupq_n_f32(0.0); R];
-            for t in 0..n {
-                let sk = hsum4x2(vaddq_f32(a[t][0], a[t][2]), vaddq_f32(a[t][1], a[t][3]));
-                delta[t] = vdupq_n_f32((*v.get_unchecked(j0 + t) - sk) * beta);
-            }
-            let mut a = [[vdupq_n_f32(0.0); 4]; R];
-            for i in (0..dim).step_by(16) {
-                let kv = [
-                    vld1q_f32(kp.add(i)),
-                    vld1q_f32(kp.add(i + 4)),
-                    vld1q_f32(kp.add(i + 8)),
-                    vld1q_f32(kp.add(i + 12)),
-                ];
-                let qv = [
-                    vld1q_f32(qp.add(i)),
-                    vld1q_f32(qp.add(i + 4)),
-                    vld1q_f32(qp.add(i + 8)),
-                    vld1q_f32(qp.add(i + 12)),
-                ];
-                for t in 0..n {
-                    let rw = mp.add((j0 + t) * dim + i);
-                    for l in 0..4 {
-                        let x = vfmaq_f32(vld1q_f32(rw.add(4 * l)), delta[t], kv[l]);
-                        vst1q_f32(rw.add(4 * l), x);
-                        a[t][l] = vfmaq_f32(a[t][l], x, qv[l]);
-                    }
+        }
+        let mut delta = [vdupq_n_f32(0.0); N];
+        for t in 0..N {
+            let sk = hsum4x2(vaddq_f32(a[t][0], a[t][2]), vaddq_f32(a[t][1], a[t][3]));
+            delta[t] = vdupq_n_f32((*v.get_unchecked(j0 + t) - sk) * beta);
+        }
+        let mut a = [[vdupq_n_f32(0.0); 4]; N];
+        for i in (0..dim).step_by(16) {
+            let kv =
+                [vld1q_f32(kp.add(i)), vld1q_f32(kp.add(i + 4)), vld1q_f32(kp.add(i + 8)), vld1q_f32(kp.add(i + 12))];
+            let qv =
+                [vld1q_f32(qp.add(i)), vld1q_f32(qp.add(i + 4)), vld1q_f32(qp.add(i + 8)), vld1q_f32(qp.add(i + 12))];
+            for t in 0..N {
+                let rw = mp.add((j0 + t) * dim + i);
+                for l in 0..4 {
+                    let x = vfmaq_f32(vld1q_f32(rw.add(4 * l)), delta[t], kv[l]);
+                    vst1q_f32(rw.add(4 * l), x);
+                    a[t][l] = vfmaq_f32(a[t][l], x, qv[l]);
                 }
             }
-            for t in 0..n {
-                let sum = hsum4x2(vaddq_f32(a[t][0], a[t][2]), vaddq_f32(a[t][1], a[t][3]));
-                *o.get_unchecked_mut(j0 + t) = sum * q_scale;
-            }
-            j0 += n;
+        }
+        for t in 0..N {
+            let sum = hsum4x2(vaddq_f32(a[t][0], a[t][2]), vaddq_f32(a[t][1], a[t][3]));
+            *o.get_unchecked_mut(j0 + t) = sum * q_scale;
         }
     }
 }
@@ -4318,47 +4334,84 @@ pub fn delta_rule_f32_sigma(
     assert!(src.is_none_or(|s| s.len() >= rows * dim));
     const R: usize = 4;
     let rr = rows / R * R;
-    let folding = fold != 1.0;
+    let s = Sig { kpp: kp.as_ptr(), kk: k.as_ptr(), qq: q.as_ptr(), fold, beta, sigma, kq, q_scale, dim };
     // SAFETY: NEON is baseline on aarch64, and every access is inside the asserted lengths
     unsafe {
-        let fv = vdupq_n_f32(fold);
-        let (kpp, kk, qq) = (kp.as_ptr(), k.as_ptr(), q.as_ptr());
         let mp = state.as_mut_ptr();
         let sp: *const f32 = src.map_or(mp as *const f32, |s| s.as_ptr());
         let mut j0 = 0;
+        while j0 < rr {
+            sigma_rows::<R>(&s, sp, mp, cp, v, o, c, j0);
+            j0 += R;
+        }
         while j0 < rows {
-            let n = if j0 < rr { R } else { 1 };
-            let mut ak = [[vdupq_n_f32(0.0); 2]; R];
-            let mut aq = [[vdupq_n_f32(0.0); 2]; R];
-            let mut cv = [vdupq_n_f32(0.0); R];
-            for t in 0..n {
-                cv[t] = vdupq_n_f32(*cp.get_unchecked(j0 + t));
-            }
-            for i in (0..dim).step_by(8) {
-                let kpv = [vld1q_f32(kpp.add(i)), vld1q_f32(kpp.add(i + 4))];
-                let kv = [vld1q_f32(kk.add(i)), vld1q_f32(kk.add(i + 4))];
-                let qv = [vld1q_f32(qq.add(i)), vld1q_f32(qq.add(i + 4))];
-                for t in 0..n {
-                    let (rs, rw) = (sp.add((j0 + t) * dim + i), mp.add((j0 + t) * dim + i));
-                    for l in 0..2 {
-                        let mut x = vfmaq_f32(vld1q_f32(rs.add(4 * l)), cv[t], kpv[l]);
-                        if folding {
-                            x = vmulq_f32(x, fv);
-                        }
-                        vst1q_f32(rw.add(4 * l), x);
-                        ak[t][l] = vfmaq_f32(ak[t][l], x, kv[l]);
-                        aq[t][l] = vfmaq_f32(aq[t][l], x, qv[l]);
+            sigma_rows::<1>(&s, sp, mp, cp, v, o, c, j0);
+            j0 += 1;
+        }
+    }
+}
+
+/// delta_rule_f32_sigma's constants for one token.
+struct Sig {
+    kpp: *const f32,
+    kk: *const f32,
+    qq: *const f32,
+    fold: f32,
+    beta: f32,
+    sigma: f32,
+    kq: f32,
+    q_scale: f32,
+    dim: usize,
+}
+
+/// delta_rule_f32_sigma's rows j0..j0 + N (N a constant, so the accumulators stay in registers).
+///
+/// # Safety
+/// As delta_rule_f32_sigma asserts.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sigma_rows<const N: usize>(
+    s: &Sig,
+    sp: *const f32,
+    mp: *mut f32,
+    cp: &[f32],
+    v: &[f32],
+    o: &mut [f32],
+    c: &mut [f32],
+    j0: usize,
+) {
+    unsafe {
+        let folding = s.fold != 1.0;
+        let fv = vdupq_n_f32(s.fold);
+        let mut ak = [[vdupq_n_f32(0.0); 2]; N];
+        let mut aq = [[vdupq_n_f32(0.0); 2]; N];
+        let mut cv = [vdupq_n_f32(0.0); N];
+        for t in 0..N {
+            cv[t] = vdupq_n_f32(*cp.get_unchecked(j0 + t));
+        }
+        for i in (0..s.dim).step_by(8) {
+            let kpv = [vld1q_f32(s.kpp.add(i)), vld1q_f32(s.kpp.add(i + 4))];
+            let kv = [vld1q_f32(s.kk.add(i)), vld1q_f32(s.kk.add(i + 4))];
+            let qv = [vld1q_f32(s.qq.add(i)), vld1q_f32(s.qq.add(i + 4))];
+            for t in 0..N {
+                let (rs, rw) = (sp.add((j0 + t) * s.dim + i), mp.add((j0 + t) * s.dim + i));
+                for l in 0..2 {
+                    let mut x = vfmaq_f32(vld1q_f32(rs.add(4 * l)), cv[t], kpv[l]);
+                    if folding {
+                        x = vmulq_f32(x, fv);
                     }
+                    vst1q_f32(rw.add(4 * l), x);
+                    ak[t][l] = vfmaq_f32(ak[t][l], x, kv[l]);
+                    aq[t][l] = vfmaq_f32(aq[t][l], x, qv[l]);
                 }
             }
-            for t in 0..n {
-                let sk = hsum4x2(ak[t][0], ak[t][1]);
-                let sq = hsum4x2(aq[t][0], aq[t][1]);
-                let d = (*v.get_unchecked(j0 + t) - sigma * sk) * beta;
-                *c.get_unchecked_mut(j0 + t) = d / sigma;
-                *o.get_unchecked_mut(j0 + t) = sigma.mul_add(sq, d * kq) * q_scale;
-            }
-            j0 += n;
+        }
+        for t in 0..N {
+            let sk = hsum4x2(ak[t][0], ak[t][1]);
+            let sq = hsum4x2(aq[t][0], aq[t][1]);
+            let d = (*v.get_unchecked(j0 + t) - s.sigma * sk) * s.beta;
+            *c.get_unchecked_mut(j0 + t) = d / s.sigma;
+            *o.get_unchecked_mut(j0 + t) = s.sigma.mul_add(sq, d * s.kq) * s.q_scale;
         }
     }
 }

@@ -1586,6 +1586,28 @@ mod gdn_bench {
 
 #[cfg(test)]
 mod sigma_tests {
+    /// delta_rule_f32 (NEON on ARM64, AVX2 on x86-64) gives delta_rule_f32_scalar's bits, for a row count that uses
+    /// both the 4-row groups and single rows, reading a base and then in place.
+    #[test]
+    fn f32_kernel_matches_scalar() {
+        let (dim, rows) = (128usize, 7usize);
+        let f = |i: usize, m: usize| ((i * m % 97) as f32 - 48.0) / 97.0;
+        let base: Vec<f32> = (0..rows * dim).map(|i| f(i, 31)).collect();
+        let (mut a, mut b) = (vec![0f32; rows * dim], vec![0f32; rows * dim]);
+        let (mut oa, mut ob) = (vec![0f32; rows], vec![0f32; rows]);
+        for t in 0..5 {
+            let q: Vec<f32> = (0..dim).map(|i| f(i + t, 7)).collect();
+            let k: Vec<f32> = (0..dim).map(|i| f(i + 3 * t, 13)).collect();
+            let v: Vec<f32> = (0..rows).map(|i| f(i + t, 5)).collect();
+            let src = (t == 0).then_some(&base[..]);
+            super::delta_rule_f32(src, &mut a, &q, &k, &v, 0.93, 0.6, 0.088, &mut oa, dim);
+            super::delta_rule_f32_scalar(src, &mut b, &q, &k, &v, 0.93, 0.6, 0.088, &mut ob, dim);
+            for (x, y) in a.iter().zip(&b).chain(oa.iter().zip(&ob)) {
+                assert_eq!(x.to_bits(), y.to_bits(), "token {t}");
+            }
+        }
+    }
+
     /// delta_rule_f32_sigma over a block (with folds forced by small decays) against the plain step token by token:
     /// the same state and outputs to rounding.
     #[test]

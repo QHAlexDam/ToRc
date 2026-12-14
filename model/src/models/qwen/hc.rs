@@ -1233,8 +1233,9 @@ impl Ngram {
                     }
                 });
             }
-            // TORC_NPU: both projections of a chunk on the NPU in one graph (they go up with the dense set, tiers/npu.rs;
-            // abliter8's Qwen4Snap35B sends ple_key / ple_value there too, MIT), else the f64-summed bf16 products here
+            // TORC_NPU: both projections of a chunk on the NPU in one graph (they go up with the dense set,
+            // tiers/npu.rs; abliter8's Qwen4Snap35B sends ple_key / ple_value there too, MIT), else the f64-summed
+            // bf16 products here
             let on_npu = match (w.tensor(&self.key.name), w.tensor(&self.val.name)) {
                 (Some(tk), Some(tv)) => crate::npu::apply(
                     &mut [
@@ -1396,13 +1397,30 @@ pub fn hc_mix(
             // a prompt block: one item per token, its streams' sums of squares run side by side. norm_gg's f64 sum is
             // one long chain of dependent adds (about 4 cycles each), so a single stream waits on itself; hc chains at
             // once hide that latency. Each stream's sum is still its own, in index order, so the bits are norm_gg's
+            // TORC_HC_NORM=f32: each stream's sum of squares in f32 over 16 independent lanes (vectorises; a
+            // rounding-level change, checked by KL), instead of ggml's f64 sum in index order
+            static F32: std::sync::LazyLock<bool> =
+                std::sync::LazyLock::new(|| crate::switches::is("TORC_HC_NORM", "f32"));
             let tok = |jj: usize| {
                 let base = (t0 + jj) * d;
                 let mut ss = [0.0f64; 8];
-                for k in 0..dm {
+                if *F32 && dm.is_multiple_of(16) {
                     for (s, acc) in ss.iter_mut().enumerate().take(hc) {
-                        let v = res[base + s * dm + k];
-                        *acc += (v * v) as f64;
+                        let r = &res[base + s * dm..base + (s + 1) * dm];
+                        let mut l = [0.0f32; 16];
+                        for c in r.chunks_exact(16) {
+                            for i in 0..16 {
+                                l[i] = c[i].mul_add(c[i], l[i]);
+                            }
+                        }
+                        *acc = l.iter().sum::<f32>() as f64;
+                    }
+                } else {
+                    for k in 0..dm {
+                        for (s, acc) in ss.iter_mut().enumerate().take(hc) {
+                            let v = res[base + s * dm + k];
+                            *acc += (v * v) as f64;
+                        }
                     }
                 }
                 for (s, &acc) in ss.iter().enumerate().take(hc) {

@@ -133,6 +133,27 @@ fn fast_on() -> bool {
 
 pub(crate) use fast::{drafter_dots, drafter_quantize};
 
+/// The indexer's int8 scores (attn.rs, TORC_QSA_IX=i8): sums[h] is the integer dot of the pooled key k (dim numbers)
+/// with query head h's row q[h dim..][..dim], for every head the sums hold. On ARM with dotprod the heads go four at
+/// a time with the key's sixteen bytes loaded once for them (neon::ix8_dots); elsewhere a plain loop a head. The
+/// sums are exact integers either way (dim x 127 x 128 is far inside 32 bits), so the two give the same numbers.
+pub(crate) fn ix8_dots(k: &[i8], q: &[i8], dim: usize, sums: &mut [i32]) {
+    assert!(k.len() >= dim && q.len() >= sums.len() * dim);
+    #[cfg(target_arch = "aarch64")]
+    {
+        static OK: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::arch::is_aarch64_feature_detected!("dotprod"));
+        if *OK {
+            // SAFETY: dotprod is there, and k holds dim numbers and q dim for each of the sums (checked above)
+            unsafe { neon::ix8_dots(k.as_ptr(), q.as_ptr(), dim, sums) };
+            return;
+        }
+    }
+    for (h, s) in sums.iter_mut().enumerate() {
+        *s = k[..dim].iter().zip(&q[h * dim..(h + 1) * dim]).map(|(&x, &y)| x as i32 * y as i32).sum();
+    }
+}
+
 /// The widest head `fast_dots` allows (fast::HD_MAX).
 pub(crate) const FAST_HD_MAX: usize = fast::HD_MAX;
 
@@ -2766,6 +2787,39 @@ mod neon {
         acc
     }
 
+    /// super::ix8_dots with SDOT: the heads four at a time, sixteen of the key's numbers loaded once for the four
+    /// and added into each head's four lanes; the numbers past the last sixteen one by one.
+    ///
+    /// # Safety
+    /// The processor has dotprod; k holds dim numbers and q dim for each of the sums.
+    #[target_feature(enable = "dotprod")]
+    pub(super) unsafe fn ix8_dots(k: *const i8, q: *const i8, dim: usize, sums: &mut [i32]) {
+        unsafe {
+            let (nh, d16) = (sums.len(), dim / 16 * 16);
+            let mut h = 0;
+            while h < nh {
+                let g = (nh - h).min(4);
+                let mut a = [vdupq_n_s32(0); 4];
+                let mut i = 0;
+                while i < d16 {
+                    let kv = vld1q_s8(k.add(i));
+                    for (j, x) in a.iter_mut().enumerate().take(g) {
+                        *x = q8_sdot(*x, kv, vld1q_s8(q.add((h + j) * dim + i)));
+                    }
+                    i += 16;
+                }
+                for (j, x) in a.iter().enumerate().take(g) {
+                    let mut s = vaddvq_s32(*x);
+                    for i in d16..dim {
+                        s += *k.add(i) as i32 * *q.add((h + j) * dim + i) as i32;
+                    }
+                    sums[h + j] = s;
+                }
+                h += g;
+            }
+        }
+    }
+
     /// TORC_ATTN_Q8's scores of NS slots over a list: entry c is row base + at[c] of the int8 keys k (hd a row) with
     /// its hd / Q8B block scales in ks. A block's product with a query's block is an exact integer sum (two SDOTs;
     /// at most 32 x 127 x 127), and the score is the sum over the blocks of (sum x the query's block scale) x the
@@ -4300,6 +4354,27 @@ mod tests {
             let worst = gathered.iter().zip(&r).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             let scale = r.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
             assert!(worst <= 1e-5 * scale.max(1e-3), "nh {nh} hd {hd} n {n}: {worst} of {scale}");
+        }
+    }
+
+    /// The indexer's int8 dots (ix8_dots, SDOT on an ARM processor with dotprod) are the integer sums of their
+    /// definition exactly: widths in whole sixteens and not, down to below sixteen, the extreme bytes among them, and
+    /// every head count through two fours and one over.
+    #[test]
+    fn ix8_dots_are_the_integer_sums() {
+        let mut s = 0x1d8e_2026_1215_0001u64;
+        for &dim in &[7usize, 16, 40, 64, 100, 128, 256] {
+            for nh in 1..=9usize {
+                let mut k: Vec<i8> = (0..dim).map(|_| (rnd(&mut s) * 127.0) as i8).collect();
+                let mut q: Vec<i8> = (0..nh * dim).map(|_| (rnd(&mut s) * 127.0) as i8).collect();
+                (k[0], k[dim - 1], q[0], q[nh * dim - 1]) = (-127, 127, -128, 127);
+                let mut got = vec![0i32; nh];
+                ix8_dots(&k, &q, dim, &mut got);
+                for h in 0..nh {
+                    let def: i32 = (0..dim).map(|i| k[i] as i32 * q[h * dim + i] as i32).sum();
+                    assert_eq!(got[h], def, "dim {dim}, {nh} heads: head {h}");
+                }
+            }
         }
     }
 

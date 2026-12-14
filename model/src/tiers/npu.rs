@@ -149,10 +149,15 @@ mod imp {
             for name in DENSE {
                 if let Some(t) = w.tensor(&format!("blk.{l}.{name}")) {
                     let (cols, rows) = t.shape();
-                    // a Q5_0 matrix (a GGUF's shared experts) goes up as its exact Q8_0 copy, still found by the mapped
-                    // matrix's address
-                    let (ty, ptr) = if t.t.ty == 6 {
-                        conv.push(to_q8_0(&Mat { ty: 6, rows, cols, data: t.data }));
+                    // a type the NPU does not take goes up as a Q8_0 copy, still found by the mapped matrix's address:
+                    // Q5_0 (a GGUF's shared experts) and IQ4_NL exactly, the K-quants, IQ4_XS and BF16 by requantising
+                    // (as the hot experts already are). Before 14 Dec 2026 only Q5_0 was copied, so a GSQ Qwen4's
+                    // delta-net, ssm_out and attention products (Q4_K/Q5_K/IQ4_XS/BF16) never reached the NPU
+                    let native = matches!(t.t.ty, 0 | 1 | 2 | 8 | 14);
+                    let copy_ok =
+                        !native && cols.is_multiple_of(32) && kernels::dequant::block_geometry(t.t.ty).is_some();
+                    let (ty, ptr) = if copy_ok {
+                        conv.push(to_q8_0(&Mat { ty: t.t.ty, rows, cols, data: t.data }));
                         (8, conv.last().unwrap().as_ptr())
                     } else {
                         (t.t.ty, t.data.as_ptr())

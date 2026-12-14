@@ -46,7 +46,10 @@ mod imp {
     /// routing is exactly the CPU path's. (gemma4: its dense branch, ffn_gate / ffn_up / ffn_down, applied one product
     /// at a time, with GELU on the CPU). qwen4exp's hyper-connection mixers: each mixer's down and up products (hc.rs
     /// hc_mix asks for them on a prompt block; the tiny inject stays on the CPU)
-    const DENSE: [&str; 17] = [
+    const DENSE: [&str; 19] = [
+        // qwen4exp's n-gram layer projections (hc.rs Ngram::apply; one layer has them)
+        "ple_key.weight",
+        "ple_value.weight",
         "hc_attn_down.weight",
         "hc_attn_up.weight",
         "hc_ffn_down.weight",

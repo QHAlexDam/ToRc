@@ -1233,8 +1233,23 @@ impl Ngram {
                     }
                 });
             }
-            bf16_mm(wk, d, dm, &emb[..cn * dm], &mut key[..cn * d], cn);
-            bf16_mm(wv, dm, dm, &emb[..cn * dm], &mut val[..cn * dm], cn);
+            // TORC_NPU: both projections of a chunk on the NPU in one graph (they go up with the dense set, tiers/npu.rs;
+            // abliter8's Qwen4Snap35B sends ple_key / ple_value there too, MIT), else the f64-summed bf16 products here
+            let on_npu = match (w.tensor(&self.key.name), w.tensor(&self.val.name)) {
+                (Some(tk), Some(tv)) => crate::npu::apply(
+                    &mut [
+                        (crate::moe::Mat::of(&tk), &mut key[..cn * d]),
+                        (crate::moe::Mat::of(&tv), &mut val[..cn * dm]),
+                    ],
+                    &emb[..cn * dm],
+                    cn,
+                ),
+                _ => false,
+            };
+            if !on_npu {
+                bf16_mm(wk, d, dm, &emb[..cn * dm], &mut key[..cn * d], cn);
+                bf16_mm(wv, dm, dm, &emb[..cn * dm], &mut val[..cn * dm], cn);
+            }
             // the gates and the convolution's inputs, token by token (each token's on one thread)
             let sd = 1.0f32 / (dm as f32).sqrt();
             let eps = h.eps;

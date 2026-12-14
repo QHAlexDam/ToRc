@@ -522,13 +522,16 @@ fn q_mm_on(
     // ARM with FEAT_I8MM (TORC_MIX_MM=0 turns it off): a prompt's products with SMMLA, two rows and two tokens at a
     // time, with the same bits (kernels::mix::neon::rows_mm). The tokens are paired up once here, over the pool, for
     // every task. Not for a matrix of a few rows (the inject's 4) or a short block (an MTP check of 2 tokens), where
-    // pairing the inputs would cost more than the products
+    // pairing the inputs would cost more than the products (TORC_MIX_MM_MIN: the shortest block paired, default 32)
     #[cfg(target_arch = "aarch64")]
     static MM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         !crate::switches::is("TORC_MIX_MM", "0") && std::arch::is_aarch64_feature_detected!("i8mm")
     });
     #[cfg(target_arch = "aarch64")]
-    let xi = (*MM && n >= 32 && rows >= 64).then(|| {
+    static MM_MIN: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| crate::switches::num("TORC_MIX_MM_MIN").unwrap_or(32).max(2));
+    #[cfg(target_arch = "aarch64")]
+    let xi = (*MM && n >= *MM_MIN && rows >= 64).then(|| {
         let pb = nb * kernels::mix::neon::PAIR_BLOCK;
         let mut xi = crate::scratch::buf::<i8>("hc.mixpair", n / 2 * pb);
         let xp = SyncPtr::new(&mut xi[..]);

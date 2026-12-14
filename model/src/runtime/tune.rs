@@ -152,15 +152,16 @@ pub fn reads_block() -> bool {
 /// The Qwen3.6-35B was measured reading faster with these than with the general 256 and 16, writing as fast and giving
 /// the same replies, and the other Qwen3.5 / 3.6 MoE models share its build. Qwen4 (GSQ IQ3_XXS, a 16K prompt on a
 /// Snapdragon X) read 145.6 tokens/s at 256, 163 at 512, 177 at 1024 and 181 at 2048 with 24 hot experts a layer,
-/// writing the same: in a bigger block each cold expert gets more tokens per pass over its weights. Every other model
-/// keeps the general values, since neither is better on every model, and so does a model read from disk through the
-/// expert cache.
+/// writing the same: in a bigger block each cold expert gets more tokens per pass over its weights. The Qwen3.6-35B
+/// (UD-Q4_K_XL) then read the same 16K prompt at 149 tokens/s in its earlier 1024-token blocks and 183 to 187 at 2048,
+/// writing the same, so it reads in 2048s too. Every other model keeps the general values, since neither is better
+/// on every model, and so does a model read from disk through the expert cache.
 fn npu_defaults() -> Option<(usize, usize)> {
     if !RESIDENT.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
     match arch() {
-        "qwen35moe" => Some((1024, 32)),
+        "qwen35moe" => Some((2048, 32)),
         "qwen4exp" => Some((2048, 24)),
         _ => None,
     }

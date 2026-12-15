@@ -290,6 +290,10 @@ one_machine_engine!(model::gptoss::Oss, false);
 /// The engine for the file at `path`: Inkling 2's, Gemma 4's or gpt-oss's own, else the qwen engine's Model (which
 /// refuses what it can't run).
 fn load(path: &str, ctx: u32) -> Box<dyn Engine> {
+    // the NPU's hot experts from this machine's usage file, as torc-server takes them: without this the tune measured
+    // an NPU with no hot experts, a layout no server runs (found 15 Dec 2026: the pair's long-prompt race saw 512 win
+    // by 2.4% where the server gains 7 to 10%). torc-tune never writes the file (usage_flush is the server's)
+    model::npu::own_usage(true);
     match arch_of(path).as_str() {
         "inkling2_loop" => {
             let m = model::models::inkling::inkling::Ink::load(path, ctx).unwrap_or_else(|e| fail(e));

@@ -962,11 +962,17 @@ fn rec_core(
                 t0 += chunk;
             }
         }
-        // TORC_REC_SIGMA=1 (qwen4exp's f32 state, blocks of 2+ tokens): the state held as sigma x S' across the
+        // TORC_REC_SIGMA=1 (qwen4exp's f32 state, blocks of SIGMA_MIN+ tokens): the state held as sigma x S' across the
         // block (kernels::delta_rule_f32_sigma: one pass a token where the plain step makes two), back to the plain S
         // at the block's end. Rounding-level change, checked by KL; off by default, the plain path below unchanged
+        // Only a prompt's blocks: the scaled state rounds differently from the plain step, so with it on short
+        // blocks too a reply's bits depended on how its tokens fell into the drafts' verify passes (2 to 17 rows,
+        // sized by the planner from measured times), and the same request gave a different reply each run (found
+        // 15 Dec 2026: three hashes in three runs; without the switch, or without drafts, one). A reply's passes
+        // now take the plain step whatever their size
+        const SIGMA_MIN: usize = 32;
         static SIGMA: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_REC_SIGMA"));
-        if f32s && *SIGMA && n >= 2 && !ly.kda {
+        if f32s && *SIGMA && n >= SIGMA_MIN && !ly.kda {
             // SAFETY: as below (4-aligned, rows * ds f32s; the base, when given, is the state's twin)
             let m32 = unsafe { std::slice::from_raw_parts_mut(m.as_mut_ptr() as *mut f32, rows * ds) };
             let s32 = src_rows.map(|s| unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, rows * ds) });

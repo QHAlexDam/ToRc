@@ -114,6 +114,8 @@ struct Drafting {
     /// and the rest of those passes: the draft block's work here, the wait for the turn, the wait for the worker's
     /// reply once the turn is back
     parts: [f64; 3],
+    /// and the worker's own time for their begin and commit
+    ctl: f64,
 }
 
 /// A reply's pipelined speculation (two machines, with qwen4exp's MTP block on the main machine; see torc-run's
@@ -253,6 +255,7 @@ impl Engine {
             here: 0.0,
             there: 0.0,
             parts: [0.0; 3],
+            ctl: 0.0,
         }))
     }
 
@@ -307,6 +310,7 @@ impl Engine {
             let t_wait = std::time::Instant::now();
             self.m.verify_recv(input.len(), &mut vl)?;
             d.parts[2] += t_wait.elapsed().as_secs_f64();
+            d.ctl += crate::pipe::later_us() as f64 / 1e6;
             let theirs = crate::pipe::last_us() as f64 / 1e6;
             d.here += mine;
             d.there += theirs;
@@ -1113,9 +1117,10 @@ impl Engine {
                 let [b, t, w] = d.parts.map(|x| x * 1e3 / p);
                 format!(
                     "; a pass {:.1} ms here, {:.1} ms on the worker, the draft block {b:.1} ms, {t:.1} ms waiting for \
-                     the turn, {w:.1} ms for the worker's reply",
+                     the turn, {w:.1} ms for the worker's reply ({:.1} ms of its time on begin and commit)",
                     d.here * 1e3 / p,
-                    d.there * 1e3 / p
+                    d.there * 1e3 / p,
+                    d.ctl * 1e3 / p
                 )
             } else {
                 String::new()

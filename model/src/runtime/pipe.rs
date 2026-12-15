@@ -606,6 +606,13 @@ thread_local! {
     static LATER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The worker's compute time for the last reply this thread read (recv, recv_with_hidden), in microseconds.
     static LAST_US: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The worker's time for the control_later requests whose replies this thread has read since later_us.
+    static LATER_US: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The worker's time for this thread's control_later requests read since the last call, in microseconds.
+pub fn later_us() -> u32 {
+    LATER_US.with(|l| l.replace(0))
 }
 
 /// The worker's compute time for the last reply this thread read, in microseconds.
@@ -630,6 +637,7 @@ fn drain(s: &mut TcpStream) -> Result<()> {
     for _ in 0..LATER.with(|l| l.replace(0)) {
         let us = read_u32(s).map_err(io)?;
         WORKER_US.fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);
+        LATER_US.with(|l| l.set(l.get() + us));
         let k = read_u32(s).map_err(io)?;
         if k != 0 {
             return err(format!("two boxes (pipeline): {k} values where an empty reply was due"));

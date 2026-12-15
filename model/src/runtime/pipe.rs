@@ -881,6 +881,15 @@ impl<M> std::ops::DerefMut for Mp<M> {
 // SAFETY: a connection's thread uses the model only in its turn (Lanes)
 unsafe impl<M> Send for Mp<M> {}
 
+/// Microseconds since the worker's first request, for the draft blocks' timing in the hang-up line.
+fn trace_us() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// When the last block on any lane finished computing (trace_us).
+static TRACE_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The largest reply the worker writes while still holding its turn (Lanes): far below a socket's buffers, so the
 /// write cannot block. A bigger one (a whole logits row, a head split's rows) is written after the turn goes back.
 const REPLY_IN_TURN: usize = 64 * 1024;
@@ -1059,6 +1068,9 @@ fn serve_conn<M: Worker>(
         // first message
         let mut fresh = true;
         let (mut nreq, mut comp) = (0usize, 0f64);
+        // the draft blocks of this connection: how many, and the microseconds each spent waiting for the turn, idle
+        // after it could have started, reading its rows, and writing its reply
+        let mut tr = [0u64; 5];
         // TORC_PROF: the worker's own profile of the decode passes since the last reset (a warm-up's replay starts
         // again from a zero state), printed when the main machine hangs up
         let prof = crate::switches::given("TORC_PROF");
@@ -1118,7 +1130,9 @@ fn serve_conn<M: Worker>(
             // with lanes, every request runs in the worker's turn, on this lane's sequence (Lanes). The turn is given
             // back before the reply is written: the main machine may read it only after a turn of its own (half_step),
             // and a reply bigger than the socket's buffers would hold the worker's turn meanwhile
+            let th = trace_us();
             let turn = lanes.map(|ln| ln.take(Some(lane), &mut m));
+            let tt = trace_us();
             if fresh {
                 // a connection starts with the hello, which checks the model and the protocol
                 if g(0) != HELLO {
@@ -1316,6 +1330,8 @@ fn serve_conn<M: Worker>(
                 }
                 c0 = m.cache_stats();
             }
+            let ts = trace_us();
+            let idle = ts.saturating_sub(th.max(TRACE_END.load(std::sync::atomic::Ordering::Relaxed)));
             let t = std::time::Instant::now();
             let r = if n > 0 && want & WANT_STATES != 0 {
                 // the layers' state frames go out through a thread of their own, so the next layer computes while the
@@ -1367,6 +1383,8 @@ fn serve_conn<M: Worker>(
                 }
             };
             let dt = t.elapsed().as_secs_f64();
+            let te = trace_us();
+            TRACE_END.store(te, std::sync::atomic::Ordering::Relaxed);
             comp += dt;
             nreq += 1;
             if n > 1 {
@@ -1392,9 +1410,27 @@ fn serve_conn<M: Worker>(
                 eprintln!("two boxes (pipeline): {e}");
                 break;
             }
+            if (2..=crate::rec::LOG_MAX).contains(&n) && want & OP_LOAD == 0 {
+                for (a, v) in tr.iter_mut().zip([1, tt - th, idle, ts - tt, trace_us() - te]) {
+                    *a += v;
+                }
+            }
         }
         let _turn = lanes.map(|ln| ln.take(None, &mut m));
         eprintln!("two boxes (pipeline): main box gone (lane {lane}) after {nreq} requests, {comp:.2} s computing");
+        if tr[0] > 0 {
+            let k = 1e-3 / tr[0] as f64;
+            eprintln!(
+                "two boxes (pipeline): lane {lane}, {} blocks of 2 to {} rows: each waited {:.1} ms for the turn, started \
+                 {:.1} ms after it could have, read its rows in {:.1} ms, wrote its reply in {:.1} ms",
+                tr[0],
+                crate::rec::LOG_MAX,
+                tr[1] as f64 * k,
+                tr[2] as f64 * k,
+                tr[3] as f64 * k,
+                tr[4] as f64 * k
+            );
+        }
         // the experts this run used go into the machine's usage file (a worker is stopped rather than exiting)
         m.usage_flush();
         if prof && ndec == 0 && nrows > 0 {

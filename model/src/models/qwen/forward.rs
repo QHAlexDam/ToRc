@@ -402,6 +402,70 @@ impl Model {
         r
     }
 
+    /// verify in two halves, for an hc model with a pipeline worker: this machine's layers run the block and the
+    /// worker is sent its half; verify_recv reads the reply. Between the two a server with several conversations gives
+    /// the turn to another one, whose half runs here while the worker has this block (serve.rs). The request asks for
+    /// every row's logits and, with an MTP block here, the rows' streams.
+    pub fn verify_send(&mut self, tokens: &[u32], pos0: u32) -> Result<()> {
+        let _w = crate::pool::Width::decode();
+        if self.hcm.is_none() || self.pipe().is_none() {
+            return err("verify_send: an hc model with a pipeline worker only");
+        }
+        let n = tokens.len();
+        if n == 0 || n > crate::rec::LOG_MAX {
+            return err("verify block empty or longer than the rollback log");
+        }
+        if pos0 as usize + n > self.n_ctx as usize {
+            return err("position past the context");
+        }
+        let s = self.split();
+        for ly in &mut self.layers[..s] {
+            if let Mixer::Rec(_, st) = &mut ly.mixer {
+                st.begin();
+            }
+        }
+        let r = (|| {
+            crate::pipe::control(s, crate::pipe::OP_BEGIN)?;
+            self.hc_embed(tokens)?;
+            self.hc_layers(tokens, pos0, 0, s)?;
+            let want = 2 | if self.mtp_hc.is_some() { crate::pipe::WANT_HIDDEN } else { 0 };
+            let rq =
+                crate::pipe::request(s, pos0, tokens, want, &self.hcm.as_ref().unwrap().res[..n * self.hc_width()]);
+            let cl = self.pipe().unwrap();
+            cl.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .write_all(&rq)
+                .map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))
+        })();
+        if r.is_err() {
+            self.commit(0);
+        }
+        self.half_t0 = Some(std::time::Instant::now());
+        r
+    }
+
+    /// The reply to verify_send for its n tokens: every row's logits and, with an MTP block here, the rows' streams
+    /// into self.hidden. A failed block keeps nothing.
+    pub fn verify_recv(&mut self, n: usize, logits: &mut [f32]) -> Result<()> {
+        let cl = self.pipe().ok_or_else(|| format::Error("verify_recv: no pipeline worker".into()))?;
+        let r = {
+            let mut st = cl.lock().unwrap_or_else(|p| p.into_inner());
+            if self.mtp_hc.is_some() {
+                self.hidden.resize(n * self.hc_width(), 0.0);
+                crate::pipe::recv_with_hidden(&mut st, logits, &mut self.hidden)
+            } else {
+                crate::pipe::recv(&mut st, logits)
+            }
+        };
+        if let Some(t0) = self.half_t0.take() {
+            crate::pipe::trip_add(t0.elapsed().as_micros() as u64);
+        }
+        if r.is_err() {
+            self.commit(0);
+        }
+        r
+    }
+
     /// Keeps the first `kept` tokens of the last verify block, leaving the recurrent state as if only they had been
     /// read (bit for bit: the rolled-back layers replay them from the log).
     pub fn commit(&mut self, kept: usize) {

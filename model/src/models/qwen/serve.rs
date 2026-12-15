@@ -271,7 +271,15 @@ impl Engine {
         let nv = self.nv;
         let mut vl = vec![0.0f32; input.len() * nv];
         let tvv = std::time::Instant::now();
-        self.m.verify(&input, p as u32, &mut vl)?;
+        if self.slot.is_some() && self.m.can_half() {
+            // several conversations on two machines: the turn is given up while the worker has this block, so another
+            // conversation's half runs here meanwhile (as half_step does for a single token)
+            self.m.verify_send(&input, p as u32)?;
+            Self::pause_at(&self.slot, &mut self.saved);
+            self.m.verify_recv(input.len(), &mut vl)?;
+        } else {
+            self.m.verify(&input, p as u32, &mut vl)?;
+        }
         let verify_secs = tvv.elapsed().as_secs_f64();
         let mut acc = 0;
         let bonus = loop {

@@ -1002,7 +1002,10 @@ impl Engine {
             // TORC_SLOTS: another slot's reply writes its token here; over the pipe, while the worker has this one
             // (half_step)
             let halves = self.slot.is_some() && dr.is_none() && ps.is_none() && !dr_due && self.m.can_half();
-            if !halves {
+            // drafts checked as a block through both machines pause inside the check (mtp_next), with the block at the
+            // worker; a pause here as well would hand the turn over with nothing sent, and the two would take turns
+            let blocks = self.slot.is_some() && dr.is_some() && self.m.can_half();
+            if !halves && !blocks {
                 Self::pause_at(&self.slot, &mut self.saved);
             }
             if dr_due {

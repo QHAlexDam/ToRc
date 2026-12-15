@@ -1374,6 +1374,8 @@ pub struct HcBufs {
 
 /// The mixer for tokens t0..n: the streams in res (n x hc d_model) go into mix (rows t0..n of n x d_model), and, when
 /// there is an inject matrix, the scatter weights' logits go into bufs.inj (n x hc).
+// from_npu is read by the aarch64 gate only
+#[cfg_attr(not(target_arch = "aarch64"), allow(unused_assignments))]
 pub fn hc_mix(
     w: &Weights,
     h: &Hparams,
@@ -1414,7 +1416,7 @@ pub fn hc_mix(
         };
         w.need(name).ok().map(|t| t.data.as_ptr() as usize)
     };
-    let inj_at = mx.inj.as_ref().map(|i| at(i));
+    let inj_at = mx.inj.as_ref().map(&at);
     // TORC_NPU_INJ=0: the inject stays on the CPU, on the quantised streams (the path before 14 Dec 2026)
     static NPU_INJ: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_NPU_INJ", "0"));
     let npu_all = *NPU_INJ && !mix_exact() && {

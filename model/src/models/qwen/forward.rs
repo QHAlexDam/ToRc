@@ -459,7 +459,7 @@ impl Model {
     /// into self.hidden. A failed block keeps nothing.
     pub fn verify_recv(&mut self, n: usize, logits: &mut [f32]) -> Result<()> {
         let cl = self.pipe().ok_or_else(|| format::Error("verify_recv: no pipeline worker".into()))?;
-        let nv = if n > 0 { logits.len() / n } else { 0 };
+        let nv = logits.len().checked_div(n).unwrap_or(0);
         let k = self.half_topk.min(0xffff).min(nv);
         let mut kv = vec![0.0f32; n * 2 * k];
         let r = {

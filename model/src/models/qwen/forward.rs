@@ -130,6 +130,8 @@ pub struct Model {
     /// TORC_SLOTS on two machines: a draft check's OP_BEGIN and OP_COMMIT go to the worker without waiting for its
     /// empty reply (pipe::control_later), so the turn is not held while the worker runs another slot's block
     pub later: bool,
+    /// The seconds this machine's half of the last verify_send took (its layers on the block)
+    pub verify_secs: f64,
     /// The blocks the last prefill_blocks_at read: all of them, unless yield_to ended it early
     pub blocks_read: usize,
     /// this sequence's split (0 until it is chosen). It is fixed from the sequence's first pass until the next
@@ -363,6 +365,7 @@ impl Model {
             yield_to: None,
             may_yield: false,
             later: false,
+            verify_secs: 0.0,
             blocks_read: 0,
             psplit: std::cell::Cell::new(0),
             half_t0: None,
@@ -430,8 +433,10 @@ impl Model {
         }
         let r = (|| {
             crate::pipe::control_later(s, crate::pipe::OP_BEGIN)?;
+            let t0 = std::time::Instant::now();
             self.hc_embed(tokens)?;
             self.hc_layers(tokens, pos0, 0, s)?;
+            self.verify_secs = t0.elapsed().as_secs_f64();
             let want = 2 | if self.mtp_hc.is_some() { crate::pipe::WANT_HIDDEN } else { 0 };
             let rq =
                 crate::pipe::request(s, pos0, tokens, want, &self.hcm.as_ref().unwrap().res[..n * self.hc_width()]);

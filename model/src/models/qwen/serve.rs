@@ -280,17 +280,22 @@ impl Engine {
         let nv = self.nv;
         let mut vl = vec![0.0f32; input.len() * nv];
         let tvv = std::time::Instant::now();
+        let mut own = None;
         if self.slot.is_some() && self.m.can_half() {
             // several conversations on two machines: the turn is given up while the worker has this block, so another
             // conversation's half runs here meanwhile (as half_step does for a single token)
             self.m.later = true;
             self.m.verify_send(&input, p as u32)?;
+            // the pass's own time for the planner: this machine's half and the worker's compute time. The wall time
+            // would hold the other conversation's half too
+            let mine = self.m.verify_secs;
             Self::pause_at(&self.slot, &mut self.saved);
             self.m.verify_recv(input.len(), &mut vl)?;
+            own = Some(mine + crate::pipe::last_us() as f64 / 1e6);
         } else {
             self.m.verify(&input, p as u32, &mut vl)?;
         }
-        let verify_secs = tvv.elapsed().as_secs_f64();
+        let verify_secs = own.unwrap_or_else(|| tvv.elapsed().as_secs_f64());
         let mut acc = 0;
         let bonus = loop {
             let pick = sp.pick(&vl[acc * nv..(acc + 1) * nv]);

@@ -603,6 +603,13 @@ pub fn control(split: usize, op: u32) -> Result<()> {
 thread_local! {
     /// The empty replies control_later has left unread on this thread's lane.
     static LATER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The worker's compute time for the last reply this thread read (recv, recv_with_hidden), in microseconds.
+    static LAST_US: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The worker's compute time for the last reply this thread read, in microseconds.
+pub fn last_us() -> u32 {
+    LAST_US.with(|l| l.get())
 }
 
 /// `control` without waiting for the worker's empty reply, which the next read on this thread's lane takes first
@@ -697,6 +704,7 @@ fn read_u32(s: &mut TcpStream) -> std::io::Result<u32> {
 pub fn recv(s: &mut TcpStream, out: &mut [f32]) -> Result<()> {
     drain(s)?;
     let us = read_u32(s).map_err(io)?;
+    LAST_US.with(|l| l.set(us));
     WORKER_US.fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);
     TRIP[1].fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);
     let k = read_u32(s).map_err(io)? as usize;
@@ -734,6 +742,7 @@ pub fn recv_any(s: &mut TcpStream) -> Result<Vec<f32>> {
 pub fn recv_with_hidden(s: &mut TcpStream, out: &mut [f32], hidden: &mut [f32]) -> Result<()> {
     drain(s)?;
     let us = read_u32(s).map_err(io)?;
+    LAST_US.with(|l| l.set(us));
     WORKER_US.fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);
     TRIP[1].fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);
     let k = read_u32(s).map_err(io)? as usize;

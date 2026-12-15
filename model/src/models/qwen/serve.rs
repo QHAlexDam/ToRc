@@ -199,6 +199,15 @@ impl Engine {
         let dm = self.m.hidden_width();
         let Some((s0, log)) = self.m.take_hidden_log() else { return Ok(None) };
         let rows = log.len() / dm;
+        // two machines: the log ends a row short, since the prompt's last token went through alone (decode) and its
+        // row is the model's hidden row now (as ps_start takes it)
+        if self.m.piped() && rows > 0 && s0 as usize == start && start + rows == last && self.m.hidden.len() >= dm {
+            self.m.mtp_note(ids)?;
+            if from < last {
+                self.m.mtp_fill(&ids[from + 1..=last], &log[(from - start) * dm..rows * dm], from as u32)?;
+            }
+            return Ok(Some(self.m.hidden[..dm].to_vec()));
+        }
         if rows == 0 || s0 as usize != start || start + rows != last + 1 {
             return Ok(None);
         }

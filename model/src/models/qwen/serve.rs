@@ -697,11 +697,15 @@ impl Engine {
         let sys = sys_at.filter(|&s| s > start && s < cut).unwrap_or(start);
         let segs: &[(usize, usize)] =
             if sys > start { &[(start, sys), (sys, cut), (cut, last)] } else { &[(start, cut), (cut, last)] };
-        // a long stretch read through a pipeline worker goes in chunks of TORC_CHECKPOINT tokens (default 4096), with
+        // a long stretch read through a pipeline worker goes in chunks of TORC_CHECKPOINT tokens (default 16384), with
         // the sequence's state saved before each one (on both machines, mark slot 2). If the link breaks mid-prompt,
         // the server reconnects with the worker keeping its state (reconnect_resume), goes back to the start of the
-        // chunk and reads it again, up to 3 times a chunk, instead of failing the prompt. 0 reads it in one piece
-        let ckn = crate::switches::num::<usize>("TORC_CHECKPOINT").unwrap_or(4096);
+        // chunk and reads it again, up to 3 times a chunk, instead of failing the prompt. 0 reads it in one piece.
+        // Each checkpoint drains the pipeline (the worker finishes while this machine waits, then waits while this one
+        // starts again), which cost a 16K prompt 10 to 14% at the earlier default of 4096 (two Snapdragon X with the
+        // NPU, Qwen4 GSQ, 15 Dec 2026: 394 tokens/s against 433 at block 512 and 450 at 1024 without it), so a chunk is
+        // now 16384: a dropped link re-reads more, a prompt that long reads faster
+        let ckn = crate::switches::num::<usize>("TORC_CHECKPOINT").unwrap_or(16384);
         // a checkpoint is also taken at the start of each piped stretch of TORC_CHECKPOINT_MIN tokens or more (default
         // 512), and the last one is kept across stretches. A drop while the system prompt or a turn's last stretch is
         // being read then goes back to it instead of failing the request. A shorter stretch is cheaper to read again

@@ -283,6 +283,7 @@ impl Engine {
         if self.slot.is_some() && self.m.can_half() {
             // several conversations on two machines: the turn is given up while the worker has this block, so another
             // conversation's half runs here meanwhile (as half_step does for a single token)
+            self.m.later = true;
             self.m.verify_send(&input, p as u32)?;
             Self::pause_at(&self.slot, &mut self.saved);
             self.m.verify_recv(input.len(), &mut vl)?;

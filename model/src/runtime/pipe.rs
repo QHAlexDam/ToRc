@@ -600,6 +600,43 @@ pub fn control(split: usize, op: u32) -> Result<()> {
     recv(&mut s, &mut [])
 }
 
+thread_local! {
+    /// The empty replies control_later has left unread on this thread's lane.
+    static LATER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// `control` without waiting for the worker's empty reply, which the next read on this thread's lane takes first
+/// (recv and its kin, or settle). The worker runs a lane's requests in the order they came, so the op still takes
+/// effect before whatever this lane sends next. For a slot that must not hold the turn while the worker is busy with
+/// another slot's block (TORC_SLOTS on two machines: OP_BEGIN before a draft check, OP_COMMIT after it).
+pub fn control_later(split: usize, op: u32) -> Result<()> {
+    let Some(cl) = client() else { return Ok(()) };
+    let mut s = cl.lock().unwrap_or_else(|p| p.into_inner());
+    s.write_all(&request(split, 0, &[], op, &[])).map_err(io)?;
+    LATER.with(|l| l.set(l.get() + 1));
+    Ok(())
+}
+
+/// Reads the empty replies control_later left on this lane, oldest first.
+fn drain(s: &mut TcpStream) -> Result<()> {
+    for _ in 0..LATER.with(|l| l.replace(0)) {
+        let us = read_u32(s).map_err(io)?;
+        WORKER_US.fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);
+        let k = read_u32(s).map_err(io)?;
+        if k != 0 {
+            return err(format!("two boxes (pipeline): {k} values where an empty reply was due"));
+        }
+    }
+    Ok(())
+}
+
+/// Reads what control_later left unread on this thread's lane, before a read that does not go through recv.
+pub fn settle() -> Result<()> {
+    let Some(cl) = client() else { return Ok(()) };
+    let mut s = cl.lock().unwrap_or_else(|p| p.into_inner());
+    drain(&mut s)
+}
+
 /// Sends a saved-state request to the worker (KEYOP): its layers from `split` at `npos` positions, saved (KEY_SAVE) or
 /// loaded (KEY_LOAD) under `key`. Ok(false) means it was not done (no worker, or no such file there).
 pub fn mark_op(split: usize, op: u32, key: u64, npos: usize) -> Result<bool> {
@@ -658,6 +695,7 @@ fn read_u32(s: &mut TcpStream) -> std::io::Result<u32> {
 
 /// Reads a reply's logits into `out` (which must be exactly its length).
 pub fn recv(s: &mut TcpStream, out: &mut [f32]) -> Result<()> {
+    drain(s)?;
     let us = read_u32(s).map_err(io)?;
     WORKER_US.fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);
     TRIP[1].fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);
@@ -677,6 +715,7 @@ const ANY_MAX: usize = 1 << 30;
 
 /// A reply of whatever length it says (a state pull, see Model::pull_range), up to ANY_MAX values.
 pub fn recv_any(s: &mut TcpStream) -> Result<Vec<f32>> {
+    drain(s)?;
     let us = read_u32(s).map_err(io)?;
     WORKER_US.fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);
     let k = read_u32(s).map_err(io)? as usize;
@@ -693,6 +732,7 @@ pub fn recv_any(s: &mut TcpStream) -> Result<Vec<f32>> {
 /// A reply that also carries the out-normed hidden rows after the logits (want | WANT_HIDDEN): the logits go into `out`
 /// and the rest into `hidden` (whose length the caller sets).
 pub fn recv_with_hidden(s: &mut TcpStream, out: &mut [f32], hidden: &mut [f32]) -> Result<()> {
+    drain(s)?;
     let us = read_u32(s).map_err(io)?;
     WORKER_US.fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);
     TRIP[1].fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);

@@ -127,6 +127,9 @@ pub struct Model {
     /// Set by the one caller that goes on from blocks_read (the server's prompt loop) around its call: no other
     /// prefill_blocks_at stops early
     pub may_yield: bool,
+    /// TORC_SLOTS on two machines: a draft check's OP_BEGIN and OP_COMMIT go to the worker without waiting for its
+    /// empty reply (pipe::control_later), so the turn is not held while the worker runs another slot's block
+    pub later: bool,
     /// The blocks the last prefill_blocks_at read: all of them, unless yield_to ended it early
     pub blocks_read: usize,
     /// this sequence's split (0 until it is chosen). It is fixed from the sequence's first pass until the next
@@ -359,6 +362,7 @@ impl Model {
             stream_pull: false,
             yield_to: None,
             may_yield: false,
+            later: false,
             blocks_read: 0,
             psplit: std::cell::Cell::new(0),
             half_t0: None,
@@ -425,7 +429,7 @@ impl Model {
             }
         }
         let r = (|| {
-            crate::pipe::control(s, crate::pipe::OP_BEGIN)?;
+            crate::pipe::control_later(s, crate::pipe::OP_BEGIN)?;
             self.hc_embed(tokens)?;
             self.hc_layers(tokens, pos0, 0, s)?;
             let want = 2 | if self.mtp_hc.is_some() { crate::pipe::WANT_HIDDEN } else { 0 };
@@ -440,7 +444,6 @@ impl Model {
         if r.is_err() {
             self.commit(0);
         }
-        self.half_t0 = Some(std::time::Instant::now());
         r
     }
 
@@ -457,9 +460,6 @@ impl Model {
                 crate::pipe::recv(&mut st, logits)
             }
         };
-        if let Some(t0) = self.half_t0.take() {
-            crate::pipe::trip_add(t0.elapsed().as_micros() as u64);
-        }
         if r.is_err() {
             self.commit(0);
         }
@@ -470,11 +470,16 @@ impl Model {
     /// read (bit for bit: the rolled-back layers replay them from the log).
     pub fn commit(&mut self, kept: usize) {
         let h = self.h.clone();
-        if self.pipe().is_some()
-            && let Err(e) =
-                crate::pipe::control(self.split(), crate::pipe::OP_COMMIT | (kept as u32) << crate::pipe::KEPT_SHIFT)
-        {
-            eprintln!("{e}");
+        if self.pipe().is_some() {
+            let op = crate::pipe::OP_COMMIT | (kept as u32) << crate::pipe::KEPT_SHIFT;
+            let r = if self.later {
+                crate::pipe::control_later(self.split(), op)
+            } else {
+                crate::pipe::control(self.split(), op)
+            };
+            if let Err(e) = r {
+                eprintln!("{e}");
+            }
         }
         for ly in &mut self.layers {
             if let Mixer::Rec(r, st) = &mut ly.mixer {
@@ -523,6 +528,7 @@ impl Model {
     /// The reply to half_send: the token's logits and, with an MTP block here, its streams before the head's mixer,
     /// into self.hidden.
     pub fn half_recv(&mut self, logits: &mut [f32]) -> Result<()> {
+        crate::pipe::settle()?;
         let cl = self.pipe().ok_or_else(|| format::Error("half_recv: no pipeline worker".into()))?;
         let mut st = cl.lock().unwrap_or_else(|p| p.into_inner());
         // the head split: the worker's early frame (the head's input) first, then rows 0..half_rows are computed here

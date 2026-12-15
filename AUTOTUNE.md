@@ -44,7 +44,9 @@ block's attention, measured on the first long prompts and kept in the same file 
 Run it with the server's environment (`TORC_NPU`, and `TORC_PIPE` with the worker up for two machines): the result
 is kept per layout, one machine or two, NPU or CPU, since the best block changes with both. On two machines it also
 races the chosen block against bigger ones on one long prompt (4,678 tokens) and keeps a second, long-prompt block
-when one wins: a pipeline's best block for a short prompt is smaller than its best for a long one. On two machines it runs on
+when one wins: a pipeline's best block for a short prompt is smaller than its best for a long one. It does not measure what one pass has settled: a
+block more than 10% behind after its first pass is not run again, the work split and pinning stop after one pass when
+the two settings are more than 10% apart, and those two stages read one text (the climb reads all three). On two machines it runs on
 the main one; with `TORC_PIPE_TUNED=1` it tunes the worker's half together with it ([TWO-BOX.md](TWO-BOX.md), Tuning
 the pair).
 

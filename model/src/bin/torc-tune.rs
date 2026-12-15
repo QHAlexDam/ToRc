@@ -116,6 +116,9 @@ const STORY: &str = include_str!("tune_story.txt");
 
 /// The prompt lengths each candidate is read at: a chat's first message, and a longer one.
 const LENS: [usize; 2] = [600, 1800];
+/// How far apart two settings must be after one pass for the other two passes to be skipped (the climb's far-behind
+/// blocks, the work split, pinning): four times the smallest margin a setting can win by.
+const FAR: f64 = 0.10;
 
 fn fail(e: impl std::fmt::Display) -> ! {
     eprintln!("torc-tune: {e}");
@@ -452,10 +455,27 @@ fn main() {
                 run(b, &lens, nt);
             }
         }
+        // a block more than FAR behind the stage's best after its first pass cannot end up chosen (a block replaces the
+        // rule on a margin of a few percent), so it is not run again; the rule always runs all three
+        let mut far: Vec<usize> = Vec::new();
+        let mut first: Vec<(usize, f64)> = Vec::new();
         for pass in 0..3 {
             let order: Vec<usize> = if pass % 2 == 0 { set.to_vec() } else { set.iter().rev().copied().collect() };
+            if pass == 1 {
+                let best = first.iter().map(|x| x.1).fold(0.0f64, f64::max);
+                far = first.iter().filter(|&&(b, s)| b != rule && s < best * (1.0 - FAR)).map(|x| x.0).collect();
+                for b in &far {
+                    eprintln!("  block {b}: more than {:.0}% behind after one pass, not run again", 100.0 * FAR);
+                }
+            }
             for b in order {
+                if far.contains(&b) {
+                    continue;
+                }
                 let (per, tps, lg) = run(b, &lens, nt);
+                if pass == 0 {
+                    first.push((b, tps));
+                }
                 eprintln!("  block {b}: pass {} of 3, {tps:.1} tokens/s ({})", pass + 1, at());
                 let s = seen.entry(b).or_insert_with(|| Seen {
                     speeds: Vec::new(),
@@ -680,29 +700,37 @@ fn main() {
             Err(e) => fail(format!("writing the result: {e}")),
         }
     }
+    // From here on a run reads the first text only (both lengths): the split and pinning compare two settings at one
+    // block, where the climb above compares blocks and needs every text. This is a third of the reading these two
+    // stages did (on a slow model they were half of a 48-minute tune)
     // the MoE work split at the chosen block: even (the default) or guided, three passes in alternating order; guided
     // is kept only when it is faster by more than the margin. The split changes no arithmetic, so the logits must
     // match. Not measured where the engine doesn't read it (Inkling), so nothing is kept that changes nothing
     let b = value;
     if reads_guided {
         eprintln!("  work split at block {b}: measuring even and guided, three passes ({})", at());
-        let mut gs = [Vec::new(), Vec::new()];
+        let mut gs: [Vec<f64>; 2] = Default::default();
         let mut g_same = true;
         for pass in 0..3 {
             let order = if pass % 2 == 0 { [0usize, 1] } else { [1, 0] };
             for g in order {
                 model::moe::set_guided(g == 1);
                 both(g == 1, model::pool::pinned(), model::pipe::NONE);
-                let (_, tps, lg) = run(b, &lens, nt);
+                let (_, tps, lg) = run(b, &lens, 1);
                 gs[g].push(tps);
                 if g == 1 && pass == 0 {
                     let (_, _, lg0) = {
                         model::moe::set_guided(false);
                         both(false, model::pool::pinned(), model::pipe::NONE);
-                        run(b, &lens, nt)
+                        run(b, &lens, 1)
                     };
                     g_same = lg.iter().zip(&lg0).all(|(a, c)| a.to_bits() == c.to_bits()) || npu;
                 }
+            }
+            // one pass settles it when the output differs or the two are FAR apart
+            if pass == 0 && (!g_same || (gs[1][0] / gs[0][0] - 1.0).abs() > FAR) {
+                eprintln!("  work split: settled after one pass");
+                break;
             }
         }
         let (s0, s1) = (median(&gs[0]), median(&gs[1]));
@@ -736,7 +764,7 @@ fn main() {
         eprintln!("  pinning: measuring pinned and not pinned, three passes ({})", at());
         // index 0 is the default, 1 the other
         let pins = [pin0, !pin0];
-        let (mut rs, mut ws) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+        let (mut rs, mut ws): ([Vec<f64>; 2], [Vec<f64>; 2]) = Default::default();
         let mut p_same = true;
         let mut lg0: Vec<f32> = Vec::new();
         for pass in 0..3 {
@@ -744,7 +772,7 @@ fn main() {
             for k in order {
                 model::pool::set_pin(pins[k]);
                 both(model::moe::guided(), pins[k], model::pipe::NONE);
-                let (_, tps, lg) = run(b, &lens, nt);
+                let (_, tps, lg) = run(b, &lens, 1);
                 rs[k].push(tps);
                 if pass == 0 && k == 0 {
                     lg0 = lg;
@@ -752,10 +780,19 @@ fn main() {
                     p_same = lg.iter().zip(&lg0).all(|(a, c)| a.to_bits() == c.to_bits()) || npu;
                 }
             }
+            // one pass settles the reading when the output differs or the two are FAR apart
+            if pass == 0 && (!p_same || (rs[1][0] / rs[0][0] - 1.0).abs() > FAR) {
+                break;
+            }
         }
         let (tid, l) = (&ids[0], lens[0]);
         model::pool::force_decode_width(0);
         for pass in 0..3 {
+            // and the writing (not pinned can write at a tenth of pinned's speed: 64 tokens of that, three times over,
+            // was most of this stage's time)
+            if pass == 1 && (ws[1][0] / ws[0][0] - 1.0).abs() > FAR {
+                break;
+            }
             let order = if pass % 2 == 0 { [0usize, 1] } else { [1, 0] };
             for k in order {
                 model::pool::set_pin(pins[k]);

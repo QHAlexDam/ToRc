@@ -92,7 +92,7 @@ fn defaults() -> Value {
         "primer": "", "firstView": "chat",
         "binDir": bin.to_string_lossy(), "port": 8080, "share": false, "apiKey": "", "lastModel": "", "ctx": 16384, "replyMax": 16384,
         "threads": "auto",
-        "npu": false, "gpu": false, "worker": "", "asWorker": false, "workerBind": "", "env": {},
+        "npu": false, "gpu": false, "fast": false, "worker": "", "asWorker": false, "workerBind": "", "env": {},
         "tools": "basic", "basic": {"now": true, "calc": true, "ctx": true, "compact": false, "wake": false},
         "mcp": [], "toolfunnel": "", "agentSetup": false,
     })
@@ -415,6 +415,9 @@ pub(crate) fn switches_for(s: &Value) -> Vec<(String, String)> {
     }
     if s["gpu"] == true {
         set(&mut env, "TORC_GPU_ATTN", "1");
+    }
+    if s["fast"] == true {
+        set(&mut env, "TORC_CPU_FAST", "1");
     }
     if let Some(w) = s["worker"].as_str().filter(|w| !w.is_empty()) {
         set(&mut env, "TORC_PIPE", w);

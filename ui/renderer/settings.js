@@ -406,6 +406,7 @@ async function readProfile() {
     if (k === 'TORC_NPU' && v === '1') {
       if (S.info.npu === 'snapdragon') patch.npu = true;
     } else if (k === 'TORC_GPU_ATTN' && v === '1') patch.gpu = true;
+    else if (k === 'TORC_CPU_FAST' && v === '1') patch.fast = true;
     else if (readableSwitch(k, v)) {
       env[k] = v;
       taken.push(`${k}=${v}`);

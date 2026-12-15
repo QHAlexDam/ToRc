@@ -82,6 +82,7 @@ const LOAD_TIME = [
   ['threads', 'CPU threads'],
   ['npu', 'NPU'],
   ['gpu', 'GPU'],
+  ['fast', 'fast mode'],
   ['worker', 'second machine'],
   ['asWorker', 'second machine'],
   ['workerBind', 'second machine'],

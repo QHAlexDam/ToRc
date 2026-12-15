@@ -67,6 +67,10 @@ window.EXPLAIN = {
     'Pinning: 1 holds each worker thread to one core, 0 leaves them to the OS. On Windows Auto-tune measures ' +
     'both and keeps the faster. On Linux they are left to the OS, but 1 has measured faster on a Snapdragon X ' +
     'under Ubuntu, so it’s worth a try there.',
+  TORC_CPU_FAST:
+    'Fast mode: set 1 and the engine uses the changes that read faster for a rounding-level cost (on the ' +
+    'Qwen4 35B, the indexer and the attention cache in 8-bit integers). Off, it is bit-exact. The Load ' +
+    'screen’s Fast mode switch sets this for you, and turning the NPU on includes it.',
   TORC_ATTN_FAST:
     'Fast attention: set 1 and long prompts read faster. It should stay accurate (its scores differ from the ' +
     'default by about 3e-5 of the largest), but I’m still testing it, so it’s off by default and replies ' +

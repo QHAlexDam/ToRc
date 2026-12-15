@@ -176,6 +176,14 @@ function openLoader() {
         'also learns which experts your work uses and reads faster from the second session.',
       ),
       row(
+        'Fast mode',
+        'Reads long prompts faster for a rounding-level change',
+        toggle(s.fast, (v) => setSettings({ fast: v })),
+        'Off, the engine is bit-exact: the same numbers as every release before it. On, it uses the changes that ' +
+        'read faster and move the result by less than the model’s own quantisation does (today, on the Qwen4 ' +
+        '35B: the indexer and the attention cache in 8-bit integers). With the NPU on these are already in use.',
+      ),
+      row(
         'GPU for long prompts',
         'A Vulkan GPU takes a share of a long prompt’s attention',
         toggle(s.gpu, (v) => setSettings({ gpu: v })),

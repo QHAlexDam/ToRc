@@ -4,6 +4,7 @@
 const FIRST = [
   'TORC_MTP',
   'TORC_DRAFT',
+  'TORC_CPU_FAST',
   'TORC_ATTN_FAST',
   'TORC_PIN',
   'TORC_DECODE_THREADS',

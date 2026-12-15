@@ -229,10 +229,11 @@ impl Shell {
         say(app, &format!("The results go to {}", results.display()));
         let on = |k: &str| if cfg[k] == true { "on" } else { "off" };
         let settings = format!(
-            "threads {}, ctx {ctx}, NPU {}, GPU {}, {}",
+            "threads {}, ctx {ctx}, NPU {}, GPU {}, fast mode {}, {}",
             cfg["threads"].as_str().unwrap_or("auto"),
             on("npu"),
             on("gpu"),
+            on("fast"),
             if cfg["worker"].as_str().is_some_and(|w| !w.is_empty()) { "two machines" } else { "one machine" }
         );
         let name = Path::new(&model).file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();

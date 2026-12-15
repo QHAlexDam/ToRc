@@ -111,6 +111,9 @@ struct Drafting {
     /// line in the log)
     here: f64,
     there: f64,
+    /// and the rest of those passes: the draft block's work here, the wait for the turn, the wait for the worker's
+    /// reply once the turn is back
+    parts: [f64; 3],
 }
 
 /// A reply's pipelined speculation (two machines, with qwen4exp's MTP block on the main machine; see torc-run's
@@ -249,6 +252,7 @@ impl Engine {
             accepted: 0,
             here: 0.0,
             there: 0.0,
+            parts: [0.0; 3],
         }))
     }
 
@@ -262,6 +266,7 @@ impl Engine {
             return Ok(nx);
         }
         self.mtp_close(d);
+        let t_block = std::time::Instant::now();
         let p = self.seen.len();
         let dm = self.m.hidden_width();
         // the chain: draft g comes from draft g - 1 and the block's last hidden row, at position p - 1 + g
@@ -286,6 +291,7 @@ impl Engine {
         let nv = self.nv;
         let mut vl = vec![0.0f32; input.len() * nv];
         let tvv = std::time::Instant::now();
+        d.parts[0] += t_block.elapsed().as_secs_f64();
         let mut own = None;
         if self.slot.is_some() && self.m.can_half() {
             // several conversations on two machines: the turn is given up while the worker has this block, so another
@@ -295,8 +301,12 @@ impl Engine {
             // the pass's own time for the planner: this machine's half and the worker's compute time. The wall time
             // would hold the other conversation's half too
             let mine = self.m.verify_secs;
+            let t_turn = std::time::Instant::now();
             Self::pause_at(&self.slot, &mut self.saved);
+            d.parts[1] += t_turn.elapsed().as_secs_f64();
+            let t_wait = std::time::Instant::now();
             self.m.verify_recv(input.len(), &mut vl)?;
+            d.parts[2] += t_wait.elapsed().as_secs_f64();
             let theirs = crate::pipe::last_us() as f64 / 1e6;
             d.here += mine;
             d.there += theirs;
@@ -305,6 +315,7 @@ impl Engine {
             self.m.verify(&input, p as u32, &mut vl)?;
         }
         let verify_secs = own.unwrap_or_else(|| tvv.elapsed().as_secs_f64());
+        let t_block = std::time::Instant::now();
         let mut acc = 0;
         let bonus = loop {
             let pick = sp.pick(&vl[acc * nv..(acc + 1) * nv]);
@@ -330,6 +341,7 @@ impl Engine {
         d.passes += 1;
         d.drafted += nd;
         d.accepted += acc;
+        d.parts[0] += t_block.elapsed().as_secs_f64();
         Ok(d.queue.pop_front().unwrap())
     }
 
@@ -1098,7 +1110,13 @@ impl Engine {
             self.mtp_close(d);
             let halves = if d.there > 0.0 && d.passes > 0 {
                 let p = d.passes as f64;
-                format!("; a pass {:.1} ms here, {:.1} ms on the worker", d.here * 1e3 / p, d.there * 1e3 / p)
+                let [b, t, w] = d.parts.map(|x| x * 1e3 / p);
+                format!(
+                    "; a pass {:.1} ms here, {:.1} ms on the worker, the draft block {b:.1} ms, {t:.1} ms waiting for \
+                     the turn, {w:.1} ms for the worker's reply",
+                    d.here * 1e3 / p,
+                    d.there * 1e3 / p
+                )
             } else {
                 String::new()
             };

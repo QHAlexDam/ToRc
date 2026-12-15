@@ -699,9 +699,16 @@ impl Engine {
         let last = ids.len() - 1;
         // drafts run on one machine, or on two once the worker's layers are pulled back after the prompt (its prompt
         // rows come back with their hidden rows for the MTP block, see forward.rs)
-        // TORC_PIPE_BLOCKDRAFT=1 (on trial): drafts checked as a block through both machines (Model::verify sends the
-        // worker its half of the block and commit tells it how many rows to keep), in place of pipelined speculation
-        let blockdraft = self.m.piped() && crate::switches::on("TORC_PIPE_BLOCKDRAFT");
+        // drafts checked as a block through both machines (Model::verify_send sends the worker its half of the block
+        // and commit tells it how many rows to keep), in place of pipelined speculation's one token a pass: with
+        // several conversations (TORC_SLOTS), where two of them fill both machines and each writes at about one
+        // machine's speed; TORC_PIPE_BLOCKDRAFT=0 keeps speculation there, =1 uses blocks with one conversation too
+        let blockdraft = self.m.can_pipespec()
+            && match crate::switches::get("TORC_PIPE_BLOCKDRAFT").as_deref() {
+                Some("0") => false,
+                Some(_) => true,
+                None => self.slot.is_some(),
+            };
         let drafting = self.mtp_d > 0 && (!self.m.piped() || self.pull || blockdraft);
         // two machines with qwen4exp's MTP block use pipelined speculation (TORC_PIPESPEC=0 turns it off)
         let pipespec = self.m.can_pipespec() && !crate::switches::is("TORC_PIPESPEC", "0") && !blockdraft;

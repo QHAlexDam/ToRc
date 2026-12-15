@@ -79,6 +79,9 @@ one is refused at the hello). The switch is off until it has been measured on ev
 - MTP drafts work over two machines (the worker returns the hidden rows with the logits). A qwen4exp file (Qwen4,
   Flash Next) drafts through the pipeline with its own draft block, or with the one `TORC_MTP_FILE` names when the
   file has none: the reply is the same text as on one machine, written faster. `TORC_MTP=0` turns it off.
+- With several conversations (`TORC_SLOTS`) a Qwen4 file's drafts are checked several at a time as one block through
+  both machines, and the conversations hand each other the machines mid-pass: two of them write at about one
+  machine's speed each (`TORC_PIPE_BLOCKDRAFT=0` goes back to one token a pass).
 - A long prompt's checkpoint is taken every 16,384 tokens (`TORC_CHECKPOINT`): each one waits for the pipeline to
   empty, so fewer of them reads faster.
 

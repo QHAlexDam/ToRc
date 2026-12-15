@@ -191,7 +191,7 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_METRICS` | diagnostic | server per-request timings |
 | `TORC_ROUTES`, `TORC_NPU_PROFILE_OUT` | diagnostic | write every call's expert routes; write a usage file of expert counts |
 | `TORC_PLANLOG`, `TORC_DRAFT_LOG`, `TORC_NPU_VERBOSE` | diagnostic | drafting planner and drafter logs; NPU detail |
-| `TORC_MTP_TAIL` | development | the prompt tokens a Qwen4 (qwen4exp) file's draft block reads before it drafts: the last n only (default twice its indexer's budget, never less than the budget and a pool). Drafts are checked by the whole model, so this changes how many are kept and never the reply; `0` reads the whole prompt, as before |
+| `TORC_MTP_TAIL` | development | a Qwen4 (qwen4exp) file's draft block reads the whole prompt before it drafts. `TORC_MTP_TAIL=n` has it read the last n tokens only (never less than its indexer's budget and a pool): a long prompt reads a few percent faster, and the block keeps fewer drafts after it, so the reply is written slower (measured at 16k: 14% slower). Drafts are checked by the whole model, so this never changes the reply |
 | `TORC_MTP_FILLHASH` | diagnostic | hash of the MTP fill, for checking it |
 | `TORC_ATTN_EXACT` | diagnostic | `1`: prompt attention in f64, the reference the faster paths' rounding is judged against (slow; changes the bits) |
 | `TORC_REC_F32`, `TORC_KV16` | diagnostic | `1`: DeltaNet state in f32; attention cache at sixteen bits: tests of the rounding (both change the bits) |

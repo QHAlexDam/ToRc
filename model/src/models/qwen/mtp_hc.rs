@@ -192,18 +192,17 @@ impl MtpHc {
 
     /// For a long prompt's fill of n rows from pos0: how many of its first rows to leave unwritten, having told the
     /// cache to forget them (KvCache::ix_forget). Drafts are checked by the whole model, so what the block has read
-    /// changes how many are kept and never the reply; and past its indexer's budget the block attends to its `top`
-    /// best pools and the newest rows anyway. So only the prompt's tail is filled: TORC_MTP_TAIL tokens (default
-    /// twice the indexer's budget, never less than the budget and a pool), from a pool's first position so every pool
-    /// in the tail is whole. 0 for a prompt not much longer than that, and with TORC_MTP_TAIL=0 (the whole prompt,
-    /// as before 15 Dec 2026).
+    /// changes how many are kept and never the reply. The default is 0, the whole prompt: with a tail of twice the
+    /// indexer's budget the block kept fewer drafts after a 16k prompt (GSQ Qwen4, one box, the same reply: 63 to 66
+    /// passes for 128 tokens against 40 to 45, 27 tok/s against 31), for 1% of the read on the CPU. TORC_MTP_TAIL=n
+    /// fills the last n tokens only (never less than the budget and a pool), from a pool's first position so every
+    /// pool in the tail is whole; 0 also for a prompt not much longer than n.
     pub fn tail_skip(&mut self, pos0: u32, n: usize) -> usize {
         let Some((kp, top)) = self.attn.ix_geometry() else { return 0 };
         let floor = (top + 1) * kp;
         let want = match crate::switches::num::<usize>("TORC_MTP_TAIL") {
-            Some(0) => return 0,
+            None | Some(0) => return 0,
             Some(t) => t.max(floor),
-            None => 2 * top * kp,
         };
         let p0 = pos0 as usize;
         if n <= want + kp {

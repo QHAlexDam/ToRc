@@ -582,8 +582,8 @@ impl Model {
     }
 
     /// Runs only the MTP block's keys and values for the rows tokens[j] / hid[j] at pos0 + j (mtp::MtpBlock::fill).
-    /// For qwen4exp's block (mtp_hc.rs) there is no keys-only path: the block's whole layer runs over the rows, without
-    /// its head, in blocks of 512 rows so a long prompt's streams are not all held at once.
+    /// For qwen4exp's block (mtp_hc.rs) that is MtpHc::fill, in blocks of 512 rows so a long prompt's streams are not
+    /// all held at once.
     pub fn mtp_fill(&mut self, tokens: &[u32], hid: &[f32], pos0: u32) -> Result<()> {
         let d = self.hidden_width();
         let Model { mtp, mtp_hc, w, h, eng, .. } = self;
@@ -593,7 +593,7 @@ impl Model {
             }
             for (k, ch) in tokens.chunks(512).enumerate() {
                 let j = k * 512;
-                b.forward(w, h, eng, ch, &hid[j * d..(j + ch.len()) * d], pos0 + j as u32, &mut [])?;
+                b.fill(w, h, eng, ch, &hid[j * d..(j + ch.len()) * d], pos0 + j as u32)?;
             }
             return Ok(());
         }

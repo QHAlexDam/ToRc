@@ -15,7 +15,7 @@
 //! past them noted in the prompt and the reply); TORC_MTP_HEAD=full uses the whole vocabulary. Drafts only decide which
 //! tokens the main model scores in a verify pass, never the output.
 
-use crate::attn::{AttnEngine, AttnLayer, KvCache, attn_block, qsa_prepare_mtp};
+use crate::attn::{AttnEngine, AttnLayer, KvCache, attn_block, attn_fill_kv, qsa_prepare_mtp};
 use crate::hc::{HcBufs, LayerHc, Mixer, combine, hc_mix, norm_gg, prep};
 use crate::hparams::Hparams;
 use crate::moe::{Mat, MoeLayer, apply_group_multi, moe_tokens};
@@ -185,6 +185,79 @@ impl MtpHc {
         pos0: u32,
         logits: &mut [f32],
     ) -> Result<Vec<f32>> {
+        self.run(w, h, eng, tokens, hid, pos0, logits, false)
+    }
+
+    /// The block's attention cache for prompt rows (tokens[j] with hid[j] at pos0 + j), whose outputs nothing reads:
+    /// the rows' streams, the first mixer, the indexer's keys and the K and V rows (attn_fill_kv), with the bits the
+    /// whole layer writes there, and no queries, attention, second mixer or experts. TORC_MTP_FILL_FULL=1 runs the
+    /// whole layer; TORC_MTP_FILLHASH=1 runs both and compares the cache (the full one last).
+    pub fn fill(
+        &mut self,
+        w: &Weights,
+        h: &Hparams,
+        eng: &AttnEngine,
+        tokens: &[u32],
+        hid: &[f32],
+        pos0: u32,
+    ) -> Result<()> {
+        static FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_MTP_FILL_FULL"));
+        if crate::switches::on("TORC_MTP_FILLHASH") {
+            self.run(w, h, eng, tokens, hid, pos0, &mut [], true)?;
+            let a = self.cache_hash();
+            self.run(w, h, eng, tokens, hid, pos0, &mut [], false)?;
+            let b = self.cache_hash();
+            eprintln!(
+                "mtp fill: {} rows from {pos0}, cache hash keys-and-values {a:016x}, full {b:016x}: {}",
+                tokens.len(),
+                if a == b { "SAME" } else { "DIFFERENT" }
+            );
+            return Ok(());
+        }
+        self.run(w, h, eng, tokens, hid, pos0, &mut [], !*FULL).map(|_| ())
+    }
+
+    /// FNV-1a over the attention cache's keys, values, scales and indexer keys (TORC_MTP_FILLHASH).
+    fn cache_hash(&self) -> u64 {
+        fn bytes<T: Copy>(v: &[T]) -> &[u8] {
+            // SAFETY: plain integer and float arrays viewed as bytes, within the slice's own length
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+        }
+        let kv = &self.kv;
+        let mut hs = 0xcbf2_9ce4_8422_2325u64;
+        let parts: [&[u8]; 10] = [
+            bytes(&kv.k),
+            bytes(&kv.v),
+            bytes(&kv.k16),
+            bytes(&kv.v16),
+            bytes(&kv.k32),
+            bytes(&kv.v32),
+            bytes(&kv.k_scale),
+            bytes(&kv.v_scale),
+            bytes(&kv.ix_raw),
+            bytes(&kv.ix_pk),
+        ];
+        for b in parts {
+            for &x in b {
+                hs = (hs ^ x as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        hs
+    }
+
+    /// forward, or with `kv_only` only its part that writes the attention cache (fill)
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &mut self,
+        w: &Weights,
+        h: &Hparams,
+        eng: &AttnEngine,
+        tokens: &[u32],
+        hid: &[f32],
+        pos0: u32,
+        logits: &mut [f32],
+        kv_only: bool,
+    ) -> Result<Vec<f32>> {
         let n = tokens.len();
         let (dm, hc) = (h.d_model as usize, h.hc as usize);
         let (d, nb, nbc) = (hc * dm, dm / QK, 2 * dm / QK);
@@ -232,6 +305,9 @@ impl MtpHc {
                 moe_tokens(ow, &self.moe, &xn, xq.view(), &mut x, n)?;
             } else {
                 qsa_prepare_mtp(ow, h, &self.attn, &mut self.kv, &xn, n, pos0);
+                if kv_only {
+                    return attn_fill_kv(ow, h, &self.attn, &mut self.kv, pos0, &xn, xq.view(), n).map(|_| Vec::new());
+                }
                 attn_block(ow, h, &self.attn, eng, &mut self.kv, pos0, None, &xn, xq.view(), &mut x, n)?;
             }
             combine(h, &mut res, &x, &self.bufs.inj, n);

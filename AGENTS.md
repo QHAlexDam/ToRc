@@ -103,9 +103,15 @@ Change one thing at a time and measure each change (section 7). In this order:
    Qwen3.6-35B and the other Qwen3.5 / 3.6 MoE models (arch `qwen35moe`) and off for the rest; try `1` on them.
    Any machine: `TORC_ATTN_FAST=1` (fast attention) reads long prompts faster. It should stay accurate (scores within
    about 3e-5 of the largest) but is still in testing: off by default, replies can differ a little.
+   Qwen4 (`qwen4exp`): `TORC_CPU_FAST=1` is fast mode: int8 attention and indexer scores and, on ARM, the mixers'
+   input at 8 bits (`TORC_MIX_PLANES=1`). Reads a long prompt 5 to 9% faster on the CPU and writes about 7% faster
+   with drafts; not bit-exact (0.382 nats from the BF16 original against 0.372 without it). Off by default; it may be
+   on together with the NPU. A `qwen4exp` file drafts with its own draft block by default (`TORC_MTP=0`: off).
 4. Snapdragon X NPU: `TORC_NPU=1` reads prompts faster. torc-server counts the experts in use and the NPU takes the most
    used ones from the next load on (the first session is slower than later ones; `TORC_NPU_HOT=0` turns that off). On
-   two machines each one does this for its own layers. It is not bit-exact, so it only touches prompts, never replies. Run `npucheck` first. On one machine
+   two machines each one does this for its own layers. It is not bit-exact. On most models it only touches prompts, never replies; with a `qwen4exp` model it also
+   turns on int8 attention and indexer scores (`TORC_ATTN_Q8=1`, `TORC_QSA_IX=i8`) and the scaled delta-net state on
+   prompt blocks (`TORC_REC_SIGMA=1`), and the int8 scores apply to replies too. Run `npucheck` first. On one machine
    with a `qwen35moe` model held whole in memory, the NPU's defaults are blocks of 2048 and 32 hot experts a layer
    (16 without 8 GB to spare), and with a `qwen4exp` model blocks of 2048 and 24 (16 likewise); other models keep 256 and 16.
 5. GPU (in the release zips, or built with the gpu feature): `TORC_GPU_ATTN=1` shares long prompts' attention between the GPU and the CPU,

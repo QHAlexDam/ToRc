@@ -184,9 +184,13 @@ moves by a few tokens a second from one reply to the next, and more on long prom
   switched off for that model.
 - **MTP**: the model's own prediction block as drafter, revertible DeltaNet state, and a draft planner that picks
   how many tokens to draft on each pass from what a pass costs on this machine. Every draft is verified by the full
-  model before it is kept, so drafts never change the output (at the default settings the NPU and GPU never take
-  those passes).
-- **Fast mode** (`TORC_TAIL_SKIP`, off by default): skips the lowest-ranked experts that are not in RAM. Not
+  model before it is kept, so at the default settings drafts never change the output. A Qwen4 file drafts with the
+  block it carries itself, on one machine and on two.
+- **Fast mode** (`TORC_CPU_FAST=1`, a switch on the app's Load screen, off by default): the changes that are faster
+  for a rounding-level cost. Today these are for Qwen4: attention and its indexer score in 8-bit integers, and on ARM
+  the mixers read their input at 8 bits. Against Qwen's own BF16 weights the 3-bit GSQ file measures 0.372 nats as it
+  is and 0.382 in fast mode. Off, ToRc is bit-exact.
+- **Skipping experts on disk** (`TORC_TAIL_SKIP`, off by default): skips the lowest-ranked experts that are not in RAM. Not
   exact: on 1,140 MMLU questions (20 a subject, thinking off, greedy) with Qwen3.8 Flash Next it scored 86.1%, the
   same as exact, and gave the same answer to 98% of them.
 - **Server** (`torc-server`): OpenAI chat completions and responses, Anthropic messages, prompts never read twice

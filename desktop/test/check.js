@@ -403,6 +403,8 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
   await sleep(1000);
   check('the model unloads', !(await page('S.loaded')));
 
+  // ---- Fast mode: the Load sheet's switch reaches the engine as TORC_CPU_FAST, and off takes it away again
+  await fast();
   // ---- this machine as the second of two, with the first machine here too
   if (args.includes('--two')) await twoMachines();
   // ---- a GGUF converted in the app, then loaded
@@ -418,6 +420,34 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
     if (j.result && j.result.data) {
       fs.writeFileSync(path.join(root, `${name}.png`), Buffer.from(j.result.data, 'base64'));
     }
+  }
+
+  async function fast() {
+    // the engine's own line "torc-server: switches ..." (the app's log) names every switch it was started with
+    const switches = () => page("(S.log.join('').match(/torc-server: switches[^\\n]*/g) || []).pop() || ''");
+    const loaded = async () => {
+      for (let i = 0; i < 600 && !(await page('S.loaded')); i++) await sleep(500);
+      return page('S.loaded');
+    };
+    await page('openLoader()');
+    await sleep(800);
+    const row = await page(
+      "[...document.querySelectorAll('.row .lb')].find((l) => l.textContent.startsWith('Fast mode'))?.textContent",
+    );
+    check('the Load sheet has a Fast mode switch', /Fast mode/.test(row || ''), row);
+    await page('setSettings({ fast: true })');
+    await page('closeSheet()');
+    await page('loadNow()');
+    const on = !!(await loaded());
+    const withIt = await switches();
+    check('Fast mode on starts the engine with TORC_CPU_FAST', on && /TORC_CPU_FAST/.test(withIt), withIt);
+    let t = on ? await say('What is 7 times 6? Answer with the number only.') : null;
+    check('the model answers in Fast mode', !!t && t.text.includes('42'), t && t.text.slice(0, 40));
+    await page('setSettings({ fast: false })');
+    await page('loadNow()');
+    const off = !!(await loaded());
+    const without = await switches();
+    check('Fast mode off starts it without', off && !/TORC_CPU_FAST/.test(without), without);
   }
 
   async function vision(picture) {

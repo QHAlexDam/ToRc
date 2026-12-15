@@ -106,7 +106,8 @@ pub fn set_npu_env() {
 ///   (TORC_QSA_IX=i8) and its attention over an int8 copy of the cache (TORC_ATTN_Q8=1); and the Qwen4 mixers'
 ///   input on one 8-bit plane (TORC_MIX_PLANES=1, ARM; as llama.cpp's Q8_0 activations): 0.382 nats, and 7% of the
 ///   write with drafts (36.6 -> 39.4 tokens/s on a 3,000-token code reply, Qwen4 GSQ, a Snapdragon X).
-/// - TORC_NPU=1: the same three, since a run with the NPU is not bit-exact anyway and they are worth more there, and
+/// - TORC_NPU=1: the indexer and the attention as above (not the mixers' plane: that is fast mode's alone, and both
+///   modes may be on together), since a run with the NPU is not bit-exact anyway and they are worth more there, and
 ///   Qwen4's delta-net state held scaled (TORC_REC_SIGMA=1): 5% of the read with the NPU (235-241 -> 247-254
 ///   tokens/s on a Snapdragon X, Qwen4 GSQ, 15 Dec 2026) and nothing on the CPU alone, where it stays off.
 fn set_modes() {
@@ -118,6 +119,8 @@ fn set_modes() {
     if switches::on("TORC_CPU_FAST") || switches::on("TORC_NPU") {
         default("TORC_QSA_IX", "i8");
         default("TORC_ATTN_Q8", "1");
+    }
+    if switches::on("TORC_CPU_FAST") {
         default("TORC_MIX_PLANES", "1");
     }
     if switches::on("TORC_NPU") {

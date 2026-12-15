@@ -55,6 +55,7 @@ fn run() {
         ix_pk: vec![],
         ix_kp: 0,
         ix_npool: 0,
+        ix_lo: 0,
         sel: vec![],
         nv: vec![],
         qsa: false,

@@ -312,16 +312,10 @@ impl Engine {
         if let Some((s0, log)) = self.m.take_hidden_log() {
             let rows = log.len() / dm;
             if rows > 0 && s0 as usize == start && start + rows == last {
-                // rows before the last: token q + 1 with q's streams, and no draft logits
-                for c0 in (0..rows).step_by(256) {
-                    let c1 = (c0 + 256).min(rows);
-                    self.m.mtp(
-                        &ids[start + c0 + 1..start + c1 + 1],
-                        &log[c0 * dm..c1 * dm],
-                        (start + c0) as u32,
-                        &mut [],
-                    )?;
-                }
+                // rows before the last: token q + 1 with q's streams. Their keys and values only, and a long
+                // prompt's tail only, as on one machine (Model::mtp_fill); before 15 Dec 2026 this ran the block's
+                // whole layer over every prompt row
+                self.m.mtp_fill(&ids[start + 1..start + rows + 1], &log[..rows * dm], start as u32)?;
             }
         }
         let hl = self.m.hidden[..dm].to_vec();

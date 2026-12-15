@@ -190,6 +190,33 @@ impl MtpHc {
         self.run(w, h, eng, tokens, hid, pos0, logits, false)
     }
 
+    /// For a long prompt's fill of n rows from pos0: how many of its first rows to leave unwritten, having told the
+    /// cache to forget them (KvCache::ix_forget). Drafts are checked by the whole model, so what the block has read
+    /// changes how many are kept and never the reply; and past its indexer's budget the block attends to its `top`
+    /// best pools and the newest rows anyway. So only the prompt's tail is filled: TORC_MTP_TAIL tokens (default
+    /// twice the indexer's budget, never less than the budget and a pool), from a pool's first position so every pool
+    /// in the tail is whole. 0 for a prompt not much longer than that, and with TORC_MTP_TAIL=0 (the whole prompt,
+    /// as before 15 Dec 2026).
+    pub fn tail_skip(&mut self, pos0: u32, n: usize) -> usize {
+        let Some((kp, top)) = self.attn.ix_geometry() else { return 0 };
+        let floor = (top + 1) * kp;
+        let want = match crate::switches::num::<usize>("TORC_MTP_TAIL") {
+            Some(0) => return 0,
+            Some(t) => t.max(floor),
+            None => 2 * top * kp,
+        };
+        let p0 = pos0 as usize;
+        if n <= want + kp {
+            return 0;
+        }
+        let lo = (p0 + n - want) / kp * kp;
+        if lo <= p0 {
+            return 0;
+        }
+        self.kv.ix_forget(p0, lo, kp);
+        lo - p0
+    }
+
     /// The block's attention cache for prompt rows (tokens[j] with hid[j] at pos0 + j), whose outputs nothing reads:
     /// the rows' streams, the first mixer, the indexer's keys and the K and V rows (attn_fill_kv), with the bits the
     /// whole layer writes there, and no queries, attention, second mixer or experts. TORC_MTP_FILL_FULL=1 runs the
@@ -265,6 +292,11 @@ impl MtpHc {
         let (d, nb, nbc) = (hc * dm, dm / QK, 2 * dm / QK);
         if n == 0 || hid.len() != n * d || (!logits.is_empty() && logits.len() != self.draft_width()) {
             return err("mtp: bad buffer sizes");
+        }
+        // rows written from pos0 on: a pool at or past pos0 that an earlier tail fill left out counts again
+        // (KvCache::ix_lo; tail_skip sets it for this fill before the first of these calls)
+        if let Some((kp, _)) = self.attn.ix_geometry() {
+            self.kv.ix_lo = self.kv.ix_lo.min(pos0 as usize / kp);
         }
         let emb = w.need("token_embd.weight")?;
         let rb = emb.row_bytes();

@@ -156,6 +156,9 @@ pub struct KvCache {
     pub ix_pk: Vec<f32>,
     pub ix_kp: usize,
     pub ix_npool: usize,
+    /// the indexer's pools below this one hold no keys and are never picked (0: every pool counts). Only the MTP
+    /// block sets it (mtp_hc.rs tail_skip: a long prompt's fill writes the tail alone); not part of a saved state
+    pub ix_lo: usize,
     pub sel: Vec<u8>,
     pub nv: Vec<u32>,
     pub qsa: bool,
@@ -182,6 +185,25 @@ impl KvCache {
         } else {
             KvFmt::I8
         }
+    }
+
+    /// Forgets the indexer's pools that hold any of positions a..b (b a multiple of the pool size): their pooled keys
+    /// are zeroed and every pool below b's is left out of the picks from now on (ix_lo). For a cache whose rows a..b
+    /// are not written (mtp_hc.rs tail_skip).
+    pub fn ix_forget(&mut self, a: usize, b: usize, kp: usize) {
+        if kp == 0 || b <= a {
+            return;
+        }
+        let (qa, qb) = (a / kp, b / kp);
+        if self.ix_npool > 0 && !self.ix_pk.is_empty() {
+            let dim = self.ix_pk.len() / self.ix_npool;
+            let end = (qb * dim).min(self.ix_pk.len());
+            if qa * dim < end {
+                self.ix_pk[qa * dim..end].fill(0.0);
+            }
+        }
+        self.ix8.hi = self.ix8.hi.min(qa);
+        self.ix_lo = qb;
     }
 
     /// The row (within a head's cap rows) that position p is kept at.
@@ -356,6 +378,7 @@ impl KvCache {
         self.gpu_lo = 0;
         self.q8.hi = 0;
         self.ix8.hi = 0;
+        self.ix_lo = 0;
         let mut need = |n: usize| -> Result<Vec<u8>> {
             let r = take(n);
             if r.len() != n {
@@ -480,6 +503,7 @@ impl KvCache {
             ix_pk: Vec::new(),
             ix_kp: 0,
             ix_npool: 0,
+            ix_lo: 0,
             sel: Vec::new(),
             nv: Vec::new(),
             qsa: false,
@@ -1178,6 +1202,11 @@ pub struct Indexer {
 }
 
 impl AttnLayer {
+    /// The indexer's pool size and the pools a token picks past the budget, if the layer has an indexer.
+    pub fn ix_geometry(&self) -> Option<(usize, usize)> {
+        self.ix.as_ref().map(|ix| (ix.kpool, ix.top))
+    }
+
     /// Loads the layer's indexer when the file has one (qwen4exp), with its geometry from the metadata.
     pub fn load_indexer(&mut self, w: &Weights, h: &Hparams) -> Result<()> {
         let l = self.l;
@@ -1377,6 +1406,9 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
     // TORC_QSA_IX=i8: the pooled keys' int8 copy brought up to date for the pools this block scores (Ix8)
     let i8_here = ix_i8() && kv.ix8_sync(dim, nv_max);
     let (top, pk) = (ix.top, &kv.ix_pk);
+    // pools below ix_lo hold no keys (KvCache::ix_forget): each scores -1, under every real score (a sum of relu
+    // terms), so none is picked while there are `top` real pools. 0 for every cache but a tail-filled MTP block's
+    let ix_lo = kv.ix_lo;
     // the scores, one item per (token, chunk of QSA_CHUNK pools), so a decode token's pools spread over every thread
     // (with one item per token, a single thread scored all of them, and the cost grew with the context on one core).
     // Each pool's score is the same sum in the same order, so the picks are the same.
@@ -1409,6 +1441,10 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
             let q = &qq[j * nh * dim..(j + 1) * nh * dim];
             let mut dots = vec![0i32; nh];
             for (p, sc) in (a..b).zip(s.iter_mut()) {
+                if p < ix_lo {
+                    *sc = -1.0;
+                    continue;
+                }
                 crate::fattn::ix8_dots(&kq[p * dim..(p + 1) * dim], q, dim, &mut dots);
                 let mut sum = 0.0f32;
                 for hh in 0..nh {
@@ -1431,6 +1467,10 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
             // SAFETY: item (j, ch) owns pools a..b of token j's score row
             let s = unsafe { scp.slice(j * npool + a, b - a) };
             for (p, sc) in (a..b).zip(s.iter_mut()) {
+                if p < ix_lo {
+                    *sc = -1.0;
+                    continue;
+                }
                 let k = &pk[p * dim..(p + 1) * dim];
                 let mut sum = 0.0f32;
                 for hh in 0..nh {
@@ -1498,6 +1538,7 @@ mod kv_bytes_tests {
             ix_pk: (0..(cap / kp + 1) * dim).map(|i| i as f32 + 0.5).collect(),
             ix_kp: if dim > 0 { kp } else { 0 },
             ix_npool: if dim > 0 { cap / kp + 1 } else { 0 },
+            ix_lo: 0,
             sel: vec![],
             nv: vec![],
             qsa: false,

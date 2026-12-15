@@ -591,8 +591,10 @@ impl Model {
             if hid.len() != tokens.len() * d {
                 return err("mtp fill: hidden rows do not match the tokens");
             }
-            for (k, ch) in tokens.chunks(512).enumerate() {
-                let j = k * 512;
+            // a long prompt: the tail alone (MtpHc::tail_skip)
+            let skip = b.tail_skip(pos0, tokens.len());
+            for (k, ch) in tokens[skip..].chunks(512).enumerate() {
+                let j = skip + k * 512;
                 b.fill(w, h, eng, ch, &hid[j * d..(j + ch.len()) * d], pos0 + j as u32)?;
             }
             return Ok(());

@@ -437,7 +437,10 @@ impl Model {
             self.hc_embed(tokens)?;
             self.hc_layers(tokens, pos0, 0, s)?;
             self.verify_secs = t0.elapsed().as_secs_f64();
-            let want = 2 | if self.mtp_hc.is_some() { crate::pipe::WANT_HIDDEN } else { 0 };
+            // each row's top K back where the sampler needs no more (half_topk, as for a single token)
+            let want = 2
+                | if self.mtp_hc.is_some() { crate::pipe::WANT_HIDDEN } else { 0 }
+                | (self.half_topk.min(0xffff) as u32) << crate::pipe::TOPK_SHIFT;
             let rq =
                 crate::pipe::request(s, pos0, tokens, want, &self.hcm.as_ref().unwrap().res[..n * self.hc_width()]);
             let cl = self.pipe().unwrap();
@@ -456,15 +459,29 @@ impl Model {
     /// into self.hidden. A failed block keeps nothing.
     pub fn verify_recv(&mut self, n: usize, logits: &mut [f32]) -> Result<()> {
         let cl = self.pipe().ok_or_else(|| format::Error("verify_recv: no pipeline worker".into()))?;
+        let nv = if n > 0 { logits.len() / n } else { 0 };
+        let k = self.half_topk.min(0xffff).min(nv);
+        let mut kv = vec![0.0f32; n * 2 * k];
         let r = {
             let mut st = cl.lock().unwrap_or_else(|p| p.into_inner());
+            let out: &mut [f32] = if k > 0 { &mut kv } else { &mut *logits };
             if self.mtp_hc.is_some() {
                 self.hidden.resize(n * self.hc_width(), 0.0);
-                crate::pipe::recv_with_hidden(&mut st, logits, &mut self.hidden)
+                crate::pipe::recv_with_hidden(&mut st, out, &mut self.hidden)
             } else {
-                crate::pipe::recv(&mut st, logits)
+                crate::pipe::recv(&mut st, out)
             }
         };
+        if k > 0 && r.is_ok() {
+            // each row's top K in a row of -inf: argmax and top-k sampling (with k <= K) pick exactly as they would
+            // from the full row (as half_recv)
+            logits.fill(f32::NEG_INFINITY);
+            for (row, top) in logits.chunks_exact_mut(nv).zip(kv.chunks_exact(2 * k)) {
+                for i in 0..k {
+                    row[top[k + i].to_bits() as usize] = top[i];
+                }
+            }
+        }
         if r.is_err() {
             self.commit(0);
         }
@@ -2093,7 +2110,8 @@ impl Model {
         }
         // bits 16.. of a request with tokens are TOPK (pipe.rs), and only a one-token logits request (mode 1) may carry
         // it, because KEPT shares those bits on the n = 0 ops above
-        if want >> crate::pipe::TOPK_SHIFT != 0 && want & 3 != 1 {
+        // (and, protocol 13, an hc model's block with every row's logits, mode 2: each row's top K)
+        if want >> crate::pipe::TOPK_SHIFT != 0 && want & 3 != 1 && !(want & 3 == 2 && self.hcm.is_some()) {
             return err(format!("bad pipeline request: a top-K count on mode {} ({n} tokens)", want & 3));
         }
         if pos0 as usize + n > self.n_ctx as usize || res.len() != n * self.stream_width() {
@@ -2179,6 +2197,14 @@ impl Model {
         if mode == 1 && k > 0 {
             self.hc_head(n, &mut lg, false)?;
             lg = crate::pipe::topk(&lg, k);
+        } else if mode == 2 && k > 0 {
+            // a draft check: each row's top K (values, then ids), row after row
+            self.hc_head(n, &mut lg, true)?;
+            let mut out = Vec::with_capacity(n * 2 * k.min(nv));
+            for row in lg.chunks_exact(nv) {
+                out.extend(crate::pipe::topk(row, k.min(nv)));
+            }
+            lg = out;
         } else {
             self.hc_head(n, &mut lg, mode == 2)?;
         }

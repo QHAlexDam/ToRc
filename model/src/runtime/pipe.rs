@@ -65,10 +65,11 @@ pub const NONE: u32 = u32::MAX;
 /// The pipe protocol version. Both machines must run the same one: any change to what goes over the wire (a new op,
 /// field or frame, or a different layout of the bytes) moves it on, so a mismatched pair refuses at the hello instead
 /// of misreading each other.
-const VERSION: u32 = 12;
+const VERSION: u32 = 13;
 /// The version's own bits in the hello's version word (above them: the lane, and RESUME).
 const VERSION_MASK: u32 = 0xffff;
-/// Protocol 12: the main machine's lane (TORC_SLOTS: its slot), in the hello's version word.
+/// Protocol 12: the main machine's lane (TORC_SLOTS: its slot), in the hello's version word. Protocol 13: a block's
+/// rows may come back as their top K (TOPK on a mode-2 request, an hc model's draft check).
 const LANE_SHIFT: u32 = 16;
 const LANE_MASK: u32 = 0xff;
 /// In the hello's version word: the main machine is coming back after a broken connection, and the worker keeps its

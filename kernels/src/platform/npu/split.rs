@@ -672,6 +672,7 @@ impl Npu {
     /// calls mix_compute, reads g and inj (and x again) in place, then calls mix_close. None, with nothing opened, when
     /// a graph is in flight, the library gives no host addresses, the backend does not take the ops or the graph cannot
     /// be made.
+    /// (Product tensors used in place in the NPU's buffer is abliter8's Qwen4Snap35B, IP-549 step 12; MIT.)
     ///
     /// # Safety
     /// The returned pointers are only valid until mix_close, and x must be written before mix_compute.

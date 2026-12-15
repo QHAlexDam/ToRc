@@ -1190,7 +1190,8 @@ fn router_f32() -> bool {
 /// Whether the NPU tier holds the routers too and gives a prompt block's router logits (moe_tokens_inner). For
 /// qwen4exp (hc) it does unless TORC_NPU_ROUTER=0: 5.7% more reading on a 13K prompt (Qwen4 GSQ, Snapdragon X), with
 /// the routing no longer the CPU path's at near ties (the top token moved on 11% of a hard text's rows, perplexity 9.16
-/// against 9.22). The other models were not measured: for them only with TORC_NPU_ROUTER=1.
+/// against 9.22). The other models were not measured: for them only with TORC_NPU_ROUTER=1. (The routers are in the
+/// list abliter8's Qwen4Snap35B sends to the NPU; MIT.)
 pub fn npu_router(hc: bool) -> bool {
     static SET: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| crate::switches::get("TORC_NPU_ROUTER").map(|v| v != "0"));

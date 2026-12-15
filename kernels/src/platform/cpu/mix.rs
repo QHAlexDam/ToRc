@@ -20,7 +20,8 @@ pub const Q8_0: u32 = 8;
 pub const IQ4_NL: u32 = 20;
 
 /// TORC_MIX_PLANES=1 (ARM): the products read only the first input plane, i.e. the input at 8 bits a block as ggml's
-/// own Q8_0 activations are (llama.cpp's and ik_llama.cpp's arithmetic for these matrices), a third of the integer
+/// own Q8_0 activations are (llama.cpp's and ik_llama.cpp's arithmetic for these matrices, as abliter8's
+/// Qwen4Snap35B runs them), a third of the integer
 /// work. The default keeps the three planes (24 bits). It changes the bits of prompts and replies alike.
 pub fn one_plane() -> bool {
     static ONE: std::sync::LazyLock<bool> =

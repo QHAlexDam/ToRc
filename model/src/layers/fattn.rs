@@ -823,7 +823,8 @@ fn token_on() -> bool {
 /// through the cache's int8 copy (attn::Q8Copy: a scale per 32 numbers), with its queries at int8 the same way and
 /// each score a sum of integer dots, a block at a time, in one pass over the positions it picked (the flat path:
 /// Fattn::run_block_ex, Fattn::q8_token, neon::q8_flat). The bits are then no longer the default's: the keys, values
-/// and queries carry int8 rounding. Without dotprod, or on any other processor, the switch does nothing.
+/// and queries carry int8 rounding. Without dotprod, or on any other processor, the switch does nothing. (Keys and
+/// values at 8 bits with a scale per 32 are llama.cpp's Q8_0 cache, which abliter8's Qwen4Snap35B runs with; MIT.)
 pub(crate) fn q8_on() -> bool {
     #[cfg(target_arch = "aarch64")]
     {

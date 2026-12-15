@@ -25,7 +25,8 @@ use format::{BlockKind, Result, err};
 use kernels::{Q8, QK, ops as kops};
 
 /// Whether a model whose file carries its own block uses it without TORC_MTP_FILE (set_own_default): torc-server does,
-/// on one machine. Code drafts 2.4 tokens a pass with it and writes a third faster (Qwen4 GSQ, Snapdragon X), with the
+/// on one machine and as the main of two (15 Dec 2026: the same replies on a CPU pair, writing 25 -> 33 to 38
+/// tokens/s). Code drafts 2.4 tokens a pass with it and writes a third faster (Qwen4 GSQ, Snapdragon X), with the
 /// same text.
 static OWN_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -73,13 +74,14 @@ impl MtpHc {
     pub fn load(w: &Weights, h: &Hparams, n_ctx: usize) -> Result<Option<MtpHc>> {
         // TORC_MTP_FILE=self: the block the model's own file carries (a GSQ-RCO Qwen4 file has blk.<n_layer>.* with its
         // nextn head, made for that file's weights), mapped a second time so that it runs as a separate file's does.
-        // A server on one machine takes it without being asked (own_default), unless TORC_MTP=0
+        // A server takes it without being asked (own_default), on one machine or as the main of two (there its drafts
+        // run as pipelined speculation, serve.rs), unless TORC_MTP=0
         let path = match crate::switches::get("TORC_MTP_FILE") {
             Some(p) => p,
             None => {
                 let has = w.tensor(&format!("blk.{}.nextn.eh_proj.weight", h.n_layer)).is_some();
                 let off = crate::switches::get("TORC_MTP").is_some_and(|v| v == "0");
-                if !(has && own_default() && !off && !crate::switches::given("TORC_PIPE")) {
+                if !(has && own_default() && !off) {
                     return Ok(None);
                 }
                 "self".to_string()

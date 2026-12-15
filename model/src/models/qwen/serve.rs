@@ -107,6 +107,10 @@ struct Drafting {
     passes: usize,
     drafted: usize,
     accepted: usize,
+    /// two machines, drafts checked as a block: the seconds its passes took here and on the worker (for the reply's
+    /// line in the log)
+    here: f64,
+    there: f64,
 }
 
 /// A reply's pipelined speculation (two machines, with qwen4exp's MTP block on the main machine; see torc-run's
@@ -243,6 +247,8 @@ impl Engine {
             passes: 0,
             drafted: 0,
             accepted: 0,
+            here: 0.0,
+            there: 0.0,
         }))
     }
 
@@ -291,7 +297,10 @@ impl Engine {
             let mine = self.m.verify_secs;
             Self::pause_at(&self.slot, &mut self.saved);
             self.m.verify_recv(input.len(), &mut vl)?;
-            own = Some(mine + crate::pipe::last_us() as f64 / 1e6);
+            let theirs = crate::pipe::last_us() as f64 / 1e6;
+            d.here += mine;
+            d.there += theirs;
+            own = Some(mine + theirs);
         } else {
             self.m.verify(&input, p as u32, &mut vl)?;
         }
@@ -1080,8 +1089,14 @@ impl Engine {
             // the open pass keeps what the reply took of it (a stop token or the length limit can end the reply inside
             // a pass)
             self.mtp_close(d);
+            let halves = if d.there > 0.0 && d.passes > 0 {
+                let p = d.passes as f64;
+                format!("; a pass {:.1} ms here, {:.1} ms on the worker", d.here * 1e3 / p, d.there * 1e3 / p)
+            } else {
+                String::new()
+            };
             eprintln!(
-                "torc-server: reply {rn}: {n} tokens in {} passes, {} of {} drafts kept",
+                "torc-server: reply {rn}: {n} tokens in {} passes, {} of {} drafts kept{halves}",
                 d.passes, d.accepted, d.drafted
             );
             eprintln!("torc-server: {}", self.pl.report(self.mtp_d + 1));

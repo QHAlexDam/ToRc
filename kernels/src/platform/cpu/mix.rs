@@ -348,6 +348,182 @@ pub mod x86 {
             }
         }
     }
+
+    /// i32 values per input block in `lane_sums`' layout: q1's four lane sums, then 256 x q2's plus q3's.
+    pub const SUMS: usize = 8;
+
+    /// Each input block's lane sums for rows_vnni (lane k: inputs 4k..4k+3 and 16+4k..16+4k+3, as lanes() takes them):
+    /// q1's, and 256 x q2's + q3's. o holds x.len() * SUMS values.
+    pub fn lane_sums(x: &[BlockX], o: &mut [i32]) {
+        assert!(o.len() >= x.len() * SUMS);
+        for (xb, ob) in x.iter().zip(o.chunks_exact_mut(SUMS)) {
+            for k in 0..4 {
+                let s = |q: &[i8; 32]| (0..4).map(|i| q[4 * k + i] as i32 + q[16 + 4 * k + i] as i32).sum::<i32>();
+                ob[k] = s(&xb.q1);
+                ob[4 + k] = 256 * s(&xb.q2) + s(&xb.q3);
+            }
+        }
+    }
+
+    /// Unsigned bytes u times signed bytes s, each four adjacent products summed into an int32 lane, by VPDPBUSD: V =
+    /// 1 AVX-VNNI's, 2 AVX512-VNNI's on 256-bit registers (x86mm::vnni). Exact: the instruction does not saturate.
+    #[inline(always)]
+    unsafe fn dp<const V: u8>(u: __m256i, s: __m256i) -> __m256i {
+        unsafe {
+            match V {
+                1 => _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, s),
+                _ => _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, s),
+            }
+        }
+    }
+
+    /// `rows` with VNNI: the same integers and the same float steps, so every one dot's bits. The weights go in as
+    /// w + 128 (unsigned) against the input planes as they are, one VPDPBUSD a plane with no widening, and 128 x the
+    /// inputs' lane sums (xs = lane_sums of the same blocks) is taken off, which is exact.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn rows_v<const V: u8>(
+        ty: u32,
+        w: &[u8],
+        rb: usize,
+        r0: usize,
+        r1: usize,
+        x: &[BlockX],
+        xs: &[i32],
+        nb: usize,
+        nv: usize,
+        y: *mut f32,
+        ys: usize,
+        kb: usize,
+    ) {
+        let bs = block_bytes(ty).expect("mixer type");
+        assert!(ty == Q8_0 || ty == IQ4_NL);
+        assert!(rb >= bs * nb && w.len() >= rb * r1 && x.len() >= nb * nv && xs.len() >= nb * nv * SUMS);
+        const MAXP: usize = 256;
+        assert!(nv <= MAXP);
+        let piece = if kb > 0 && (r1 - r0) * nv <= MAXP { kb.min(nb) } else { nb };
+        let split = piece < nb;
+        unsafe {
+            let tbl = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+            let top = _mm256_set1_epi8(-128);
+            let mut accs = [_mm_setzero_ps(); MAXP];
+            let mut rr = r0;
+            while rr < r1 {
+                let (ra, rz) = if split { (r0, r1) } else { (rr, rr + 1) };
+                for a in accs[..(rz - ra) * nv].iter_mut() {
+                    *a = _mm_setzero_ps();
+                }
+                let mut b0 = 0;
+                while b0 < nb {
+                    let b1 = (b0 + piece).min(nb);
+                    for r in ra..rz {
+                        let wp = w.as_ptr().add(r * rb);
+                        let acc = &mut accs[(r - ra) * nv..(r - ra + 1) * nv];
+                        for b in b0..b1 {
+                            let (wv, d) = weights(ty, wp.add(b * bs), tbl);
+                            let u = _mm256_xor_si256(wv, top);
+                            for (j, a) in acc.iter_mut().enumerate() {
+                                let xb = &*x.as_ptr().add(j * nb + b);
+                                let d1 = dp::<V>(u, _mm256_loadu_si256(xb.q1.as_ptr() as *const __m256i));
+                                let d2 = dp::<V>(u, _mm256_loadu_si256(xb.q2.as_ptr() as *const __m256i));
+                                let d3 = dp::<V>(u, _mm256_loadu_si256(xb.q3.as_ptr() as *const __m256i));
+                                let c = _mm256_add_epi32(_mm256_slli_epi32::<8>(d2), d3);
+                                let sp = xs.as_ptr().add((j * nb + b) * SUMS) as *const __m128i;
+                                // the two halves' lanes together, less 128 x the inputs' lane sums
+                                let fold = |v: __m256i, s: __m128i| {
+                                    let t = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+                                    _mm_sub_epi32(t, _mm_slli_epi32::<7>(s))
+                                };
+                                let i1 = fold(d1, _mm_loadu_si128(sp));
+                                let ic = fold(c, _mm_loadu_si128(sp.add(1)));
+                                let sc = d * xb.c;
+                                let sc1 = sc * 65536.0;
+                                *a = _mm_fmadd_ps(_mm_cvtepi32_ps(i1), _mm_set1_ps(sc1), *a);
+                                *a = _mm_fmadd_ps(_mm_cvtepi32_ps(ic), _mm_set1_ps(sc), *a);
+                            }
+                        }
+                    }
+                    b0 = b1;
+                }
+                for r in ra..rz {
+                    for j in 0..nv {
+                        let mut a = [0.0f32; 4];
+                        _mm_storeu_ps(a.as_mut_ptr(), accs[(r - ra) * nv + j]);
+                        *y.add(j * ys + r) = (a[0] + a[1]) + (a[2] + a[3]);
+                    }
+                }
+                rr = rz;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn rows_vnni_avx(
+        ty: u32,
+        w: &[u8],
+        rb: usize,
+        r0: usize,
+        r1: usize,
+        x: &[BlockX],
+        xs: &[i32],
+        nb: usize,
+        nv: usize,
+        y: *mut f32,
+        ys: usize,
+        kb: usize,
+    ) {
+        unsafe { rows_v::<1>(ty, w, rb, r0, r1, x, xs, nb, nv, y, ys, kb) }
+    }
+
+    #[target_feature(enable = "avx2,fma,avx512vnni,avx512vl")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn rows_vnni_512(
+        ty: u32,
+        w: &[u8],
+        rb: usize,
+        r0: usize,
+        r1: usize,
+        x: &[BlockX],
+        xs: &[i32],
+        nb: usize,
+        nv: usize,
+        y: *mut f32,
+        ys: usize,
+        kb: usize,
+    ) {
+        unsafe { rows_v::<2>(ty, w, rb, r0, r1, x, xs, nb, nv, y, ys, kb) }
+    }
+
+    /// `rows` by VPDPBUSD, in the form v names (crate::x86mm::vnni: 1 or 2): rows r0..r1 against nv input vectors of
+    /// nb blocks, xs = lane_sums of the same blocks, into y[j * ys + r]. Every one dot's bits.
+    ///
+    /// # Safety
+    /// As `rows`, and the CPU must have the VNNI form v names (x86mm::vnni() says which it has).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rows_vnni(
+        v: u8,
+        ty: u32,
+        w: &[u8],
+        rb: usize,
+        r0: usize,
+        r1: usize,
+        x: &[BlockX],
+        xs: &[i32],
+        nb: usize,
+        nv: usize,
+        y: *mut f32,
+        ys: usize,
+        kb: usize,
+    ) {
+        unsafe {
+            if v == 1 {
+                rows_vnni_avx(ty, w, rb, r0, r1, x, xs, nb, nv, y, ys, kb)
+            } else {
+                rows_vnni_512(ty, w, rb, r0, r1, x, xs, nb, nv, y, ys, kb)
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -715,6 +891,57 @@ pub mod neon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rows_vnni gives rows' bits (which are dot's), for both mixer types, with and without pieces, on a CPU with VNNI.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    #[test]
+    fn x86_rows_vnni_is_rows() {
+        let v = crate::x86mm::vnni();
+        if v == 0 {
+            return;
+        }
+        let (nb, rows, nv) = (5usize, 7usize, 6usize);
+        let mut s = 0x9E3779B97F4A7C15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let xf: Vec<f32> = (0..nv * nb * 32).map(|_| ((next() >> 40) as f32 / 8388608.0 - 1.0) * 3.0).collect();
+        let mut x = vec![BlockX::default(); nv * nb];
+        quantize(&xf, &mut x);
+        // the planes' extremes, which the offset form must also take
+        x[0].q2 = [-128; 32];
+        x[0].q3 = [127; 32];
+        x[1].q1 = [-127; 32];
+        for ty in [Q8_0, IQ4_NL] {
+            let bs = block_bytes(ty).unwrap();
+            let rb = bs * nb;
+            let mut w: Vec<u8> = (0..rows * rb).map(|_| (next() >> 33) as u8).collect();
+            for r in 0..rows {
+                for b in 0..nb {
+                    // a small positive fp16 scale (0x2C00 = 2^-4)
+                    w[r * rb + b * bs] = 0;
+                    w[r * rb + b * bs + 1] = 0x2C;
+                }
+            }
+            let mut xw = vec![0i16; nv * nb * x86::WIDE];
+            x86::widen(&x, &mut xw);
+            let mut xs = vec![0i32; nv * nb * x86::SUMS];
+            x86::lane_sums(&x, &mut xs);
+            for kb in [0usize, 2] {
+                let (mut a, mut b) = (vec![0.0f32; nv * rows], vec![0.0f32; nv * rows]);
+                // SAFETY: AVX2 and FMA are compiled in, v is the form this CPU has, and the outputs are nv * rows long
+                unsafe {
+                    x86::rows(ty, &w, rb, 0, rows, &x, &xw, nb, nv, a.as_mut_ptr(), rows, kb);
+                    x86::rows_vnni(v, ty, &w, rb, 0, rows, &x, &xs, nb, nv, b.as_mut_ptr(), rows, kb);
+                }
+                let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&a), bits(&b), "type {ty} kb {kb}");
+            }
+        }
+    }
 
     fn lcg(s: &mut u64) -> f32 {
         *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

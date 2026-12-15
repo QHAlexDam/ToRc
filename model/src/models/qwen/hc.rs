@@ -596,6 +596,23 @@ fn q_mm_on(
             xw
         })
     };
+    // with VNNI (kernels::x86mm::vnni; TORC_VNNI=0 turns it off): the same products by VPDPBUSD on the planes as they
+    // are (kernels::mix::x86::rows_vnni, the same bits), which wants each input block's lane sums
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    let (vn, xs) = {
+        use kernels::mix::x86::SUMS;
+        let vn = if xw.is_some() { kernels::x86mm::vnni() } else { 0 };
+        let mut xs = crate::scratch::buf::<i32>("hc.mixsums", if vn > 0 { n * nb * SUMS } else { 0 });
+        if vn > 0 {
+            let sp = SyncPtr::new(&mut xs[..]);
+            crate::pool::par_for(n, &|j| {
+                // SAFETY: item j owns vector j's sums
+                let o = unsafe { sp.slice(j * nb * SUMS, nb * SUMS) };
+                kernels::mix::x86::lane_sums(&x[j * nb..(j + 1) * nb], o);
+            });
+        }
+        (vn, xs)
+    };
     let yp = SyncPtr::new(y);
     let nrc = rows.div_ceil(chunk);
     let tm = token_major();
@@ -637,6 +654,29 @@ fn q_mm_on(
                     kb,
                 ),
             }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+        if vn > 0 {
+            // SAFETY: AVX2 and FMA are compiled in and the CPU has the VNNI form vn names; item i owns rows r0..r1 of
+            // vectors j0..j1's outputs
+            unsafe {
+                kernels::mix::x86::rows_vnni(
+                    vn,
+                    ty,
+                    data,
+                    rb,
+                    r0,
+                    r1,
+                    &x[j0 * nb..j1 * nb],
+                    &xs[j0 * nb * kernels::mix::x86::SUMS..j1 * nb * kernels::mix::x86::SUMS],
+                    nb,
+                    j1 - j0,
+                    yp.at(j0 * rows),
+                    rows,
+                    if j1 - j0 > 1 { *KB } else { 0 },
+                )
+            };
+            return;
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
         if let Some(xw) = &xw {

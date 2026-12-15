@@ -740,9 +740,15 @@ impl Engine {
                     let n = it.next().flatten().unwrap_or(2048);
                     (b > 0).then_some((b, n))
                 });
+                // without the switch: torc-tune's long-prompt block for this layout, if it raced one (tune.rs
+                // long_block)
                 let bs = match *LONG {
                     Some((b, n)) if total >= n => b,
-                    _ => self.block,
+                    Some(_) => self.block,
+                    None => match crate::tune::long_block(self.block) {
+                        Some((b, n)) if total >= n => b,
+                        _ => self.block,
+                    },
                 };
                 // a block read up to p1, `rows` of it: the progress line and TORC_METRICS
                 let mut progress = |p1: usize, rows: usize| {
@@ -1643,6 +1649,14 @@ fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
         "torc-server: MTP drafts {}",
         if e.mtp_d > 0 { format!("on (up to {} a pass, planned)", e.mtp_d) } else { "off".to_string() }
     );
+    if !crate::switches::given("TORC_BLOCK_LONG")
+        && let Some((b, n)) = crate::tune::long_block(e.block)
+    {
+        eprintln!(
+            "torc-server: prompts of {n} tokens or more are read in blocks of {b} (torc-tune), shorter ones in {}",
+            e.block
+        );
+    }
     if e.m.can_pipespec() {
         eprintln!(
             "torc-server: pipelined speculation {}",

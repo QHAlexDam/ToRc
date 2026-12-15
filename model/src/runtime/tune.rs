@@ -223,6 +223,25 @@ pub fn tuned_block() -> Option<usize> {
     tuned_block_in(T.get_or_init(read), &layout(), block_rule())
 }
 
+/// The tuned long-prompt block in a tune file's contents `v` for the layout `lay`: (block, from), a prompt of `from`
+/// tokens or more being read in blocks of `block`. torc-tune measures it on two machines, where the best block for
+/// a long prompt is bigger than the best for a short one (Qwen4 GSQ, two Snapdragon X with the NPU, 15 Dec 2026: 128
+/// reads a 584-token prompt 5% faster than 512, and 512 reads 4K and 16K 27% faster than 128). It stands only beside
+/// the short block it was raced against (`block`): after TORC_BLOCK or a new tune it is passed over.
+fn long_block_in(v: &Value, lay: &str, block: usize) -> Option<(usize, usize)> {
+    let e = v.get(lay)?.get("block_long")?;
+    let b = e.get("value")?.as_u64().filter(|&b| b > 0)? as usize;
+    let from = e.get("from")?.as_u64().filter(|&n| n > 0)? as usize;
+    (e.get("block")?.as_u64()? as usize == block).then_some((b, from))
+}
+
+/// The tuned long-prompt block for this layout beside the short block `block`, if any (long_block_in). TORC_BLOCK_LONG
+/// comes first (serve.rs).
+pub fn long_block(block: usize) -> Option<(usize, usize)> {
+    static T: OnceLock<Value> = OnceLock::new();
+    long_block_in(T.get_or_init(read), &layout(), block)
+}
+
 #[cfg(test)]
 mod pair_tests {
     use super::*;
@@ -264,5 +283,18 @@ mod pair_tests {
         assert_eq!(tuned_block_in(&v, "two-cpu", 512), Some(128));
         assert_eq!(tuned_block_in(&v, "two-npu", 128), None);
         assert_eq!(tuned_block_in(&v, "one-gpu", 512), None);
+    }
+
+    /// A long-prompt block stands only beside the short block it was raced against; a zero is none.
+    #[test]
+    fn a_long_block_stands_beside_its_short_block() {
+        let v = json!({
+            "two-npu": {"block_long": {"value": 512, "from": 2048, "block": 128}},
+            "two-cpu": {"block_long": {"value": 0, "from": 0, "block": 128}},
+        });
+        assert_eq!(long_block_in(&v, "two-npu", 128), Some((512, 2048)));
+        assert_eq!(long_block_in(&v, "two-npu", 256), None);
+        assert_eq!(long_block_in(&v, "two-cpu", 128), None);
+        assert_eq!(long_block_in(&v, "one-cpu", 128), None);
     }
 }

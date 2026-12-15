@@ -607,6 +607,51 @@ fn main() {
         }
         value = big;
     }
+    // Long-prompt block (two machines): the standard prompts are 600 and 1,800 tokens, and on a pipeline the best block
+    // for those is not the best for a long prompt (a short prompt wants many small blocks so both machines work at
+    // once; a long one has blocks enough and gains from bigger ones). So race the chosen block against double it on
+    // one long prompt (the first text, LONG_LEN tokens, a multiple of no candidate), and keep doubling while the
+    // bigger block wins by the margin with the same next token, up to an eighth of the prompt. The server then reads
+    // a prompt of four long blocks or more in the long block (tune.rs long_block); TORC_BLOCK_LONG overrides it.
+    const LONG_LEN: usize = 4678;
+    let mut long = value;
+    let mut long_race: Vec<serde_json::Value> = Vec::new();
+    if model::switches::given("TORC_PIPE") {
+        let fits = LONG_LEN + 1 < ctx as usize && LONG_LEN < ids[0].len();
+        if !fits {
+            eprintln!(
+                "  long-prompt block: not measured, it needs a {LONG_LEN}-token prompt and the context is {ctx} (raise \
+                the ctx argument)"
+            );
+        }
+        while fits && long * 2 <= max_block && long * 2 * 8 <= LONG_LEN {
+            let big = long * 2;
+            eprintln!("  long-prompt block: {long} against {big} on a {LONG_LEN}-token prompt ({})", at());
+            let (mut sv, mut sb) = (Vec::new(), Vec::new());
+            let (_, _, lv0) = run(long, &[LONG_LEN], 1); // warm-ups, and the reference next token
+            let (_, _, lb0) = run(big, &[LONG_LEN], 1);
+            let same_tok = argmax(&lv0) == argmax(&lb0);
+            for pass in 0..3 {
+                let order = if pass % 2 == 0 { [(long, false), (big, true)] } else { [(big, true), (long, false)] };
+                for &(bb, is_big) in &order {
+                    let tps = run(bb, &[LONG_LEN], 1).1;
+                    if is_big { sb.push(tps) } else { sv.push(tps) }
+                }
+            }
+            let (mv, mb) = (median(&sv), median(&sb));
+            let win = same_tok && mb > mv * (1.0 + margin);
+            eprintln!(
+                "  long-prompt block at {LONG_LEN} tokens: block {long} {mv:.1}, block {big} {mb:.1} tokens/s{}  <- {}",
+                if same_tok { "" } else { " (another next token: not used)" },
+                if win { big } else { long }
+            );
+            long_race.push(json!({"prompt": LONG_LEN, "block": long, "speeds": sv, "bigger": big, "bigger_speeds": sb}));
+            if !win {
+                break;
+            }
+            long = big;
+        }
+    }
     let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let runs: serde_json::Map<String, serde_json::Value> =
         cands.iter().zip(&speeds).map(|(b, v)| (b.to_string(), json!(v))).collect();
@@ -618,6 +663,17 @@ fn main() {
     match model::tune::put("block", entry) {
         Ok(p) => eprintln!("torc-tune: block {value} kept in {}", p.display()),
         Err(e) => fail(format!("writing the result: {e}")),
+    }
+    // the long-prompt block beside it (two machines): always written there, so an old one does not outlive a new tune
+    if model::switches::given("TORC_PIPE") {
+        let (lv, from) = if long > value { (long, long * 4) } else { (0, 0) };
+        let entry =
+            json!({"value": lv, "from": from, "block": value, "race": long_race, "threads": threads, "when": when});
+        match model::tune::put("block_long", entry) {
+            Ok(_) if lv > 0 => eprintln!("torc-tune: prompts of {from} tokens or more in blocks of {lv}"),
+            Ok(_) => eprintln!("torc-tune: no bigger block for long prompts"),
+            Err(e) => fail(format!("writing the result: {e}")),
+        }
     }
     // the MoE work split at the chosen block: even (the default) or guided, three passes in alternating order; guided
     // is kept only when it is faster by more than the margin. The split changes no arithmetic, so the logits must

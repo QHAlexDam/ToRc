@@ -35,7 +35,7 @@ The switches are read once, when the program starts, so changing one means start
 | Switch | Kind | What it does |
 |---|---|---|
 | `TORC_BLOCK` | setting | the prompt block size the server reads with (else the tuned value if it was measured from the same rule, else the rule: 512 on the CPU, 256 with the NPU, or 2048 with the NPU on the Qwen3.6-35B, the other Qwen3.5 / 3.6 MoE models and Qwen4 when the whole model is in memory, and 128 on two machines; Inkling 2: 512 on one machine, 256 on two; Gemma 4 and gpt-oss: 512) |
-| `TORC_BLOCK_LONG` | setting | block size for long prompts |
+| `TORC_BLOCK_LONG` | setting | `b[,n]`: a prompt of n tokens or more (default 2048) is read in blocks of b. Without it, on two machines, torc-tune's long-prompt block is used if it found one (a prompt of four such blocks or more) |
 | `TORC_CHECKPOINT`, `TORC_CHECKPOINT_MIN` | development: `TORC_CHECKPOINT`; the rest setting | state checkpoints while reading a prompt (retry granularity; the fewest tokens worth one) |
 | `TORC_LARGE_LAYERS` | setting | `a-b`: TORC_EXPERTS_LARGE copies only layers a..b (a two-machine Inkling's share; the rest stay untouched in the mapping) |
 | `TORC_INK_WAVE` | development | Inkling: `0` runs a prompt block's experts one at a time instead of as one wave (same bits) |

@@ -645,7 +645,8 @@ fn main() {
                 if same_tok { "" } else { " (another next token: not used)" },
                 if win { big } else { long }
             );
-            long_race.push(json!({"prompt": LONG_LEN, "block": long, "speeds": sv, "bigger": big, "bigger_speeds": sb}));
+            long_race
+                .push(json!({"prompt": LONG_LEN, "block": long, "speeds": sv, "bigger": big, "bigger_speeds": sb}));
             if !win {
                 break;
             }

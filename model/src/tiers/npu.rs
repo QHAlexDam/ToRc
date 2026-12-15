@@ -336,7 +336,7 @@ mod imp {
                 kernels::npu::NATIVE_EXT.len()
             );
         }
-        // TORC_NPU_PARCOPY=1: the copies in and out of a big graph over the pool. Off by default: at 13K on box2 it
+        // TORC_NPU_PARCOPY=1: the copies in and out of a big graph over the pool. Off by default: at 13K on a Snapdragon X it
         // took the copies from 7.2 s to 6.0 s of a ~110 s prompt and the prompt no faster (the NPU's buffer is the
         // limit, not one thread), 14 Dec 2026. Not with TORC_NPU_ASYNC, whose helper thread starts graphs
         if crate::switches::on("TORC_NPU_PARCOPY") && !crate::switches::on("TORC_NPU_ASYNC") {

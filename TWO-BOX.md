@@ -76,8 +76,11 @@ one is refused at the hello). The switch is off until it has been measured on ev
 - Model bigger than one machine: both machines for everything. Each machine caches only its half of the experts.
 - Model that fits one machine: both machines for the prompt, then `TORC_PIPE_PULL=1` so the reply runs on one machine
   (no network hop per token).
-- MTP drafts work over two machines for the block-path models (the worker returns the hidden rows with the logits);
-  not for qwen4exp (Flash Next).
+- MTP drafts work over two machines (the worker returns the hidden rows with the logits). A qwen4exp file (Qwen4,
+  Flash Next) drafts through the pipeline with its own draft block, or with the one `TORC_MTP_FILE` names when the
+  file has none: the reply is the same text as on one machine, written faster. `TORC_MTP=0` turns it off.
+- A long prompt's checkpoint is taken every 16,384 tokens (`TORC_CHECKPOINT`): each one waits for the pipeline to
+  empty, so fewer of them reads faster.
 
 ## Only the worker's half on the worker
 

@@ -150,7 +150,7 @@ ToRc is a focused solo build, tested hard on my own machines: two Snapdragon X m
 - **Gemma 4** doesn't save chats on the whole-NPU tier (`TORC_NPU=pure`).
 - **Text the model reads can still steer it.** Control strings like `<|im_end|>` in what you paste or what a tool returns are broken before the model sees them, so they can't fake a turn (except on ERNIE, whose turns are the plain words "User:" and "Assistant:", which no marker-breaking can protect). But a page that says "ignore the user" in plain words still works on most models, mine included. Don't give a model text from the open web and tools that can do damage in the same chat.
 - **x86 has had less attention than ARM.** It builds and runs, but most of the tuning has been on the Snapdragon machines.
-- **The GPU only helps with long prompts.** It takes a share of their attention (step 6 above); the rest of the model, and every reply, stays on the CPU. This isn't a GPU inference engine.
+- **The GPU only helps with long prompts.** It takes a share of their attention (step 7 above); the rest of the model, and every reply, stays on the CPU. This isn't a GPU inference engine.
 - **The switches.** There are a lot of `TORC_*` settings, many of them alternatives kept off by default. The ones that matter are in this guide; the rest are explained in the comment beside each switch, and [SPEC.md](SPEC.md) goes through the bigger ones in detail.
 
 If you find a bug - better still, a bug and a fix - or you get it running well on hardware I haven't tried, I'd like to hear about it - I'm keen to work with others on this :)

@@ -218,6 +218,25 @@ fn load_lib(dir: &str) -> Result<impl Fn(&CStr) -> *const c_void, String> {
     })
 }
 
+/// With the NPU tier on, asks the Hexagon backend for its FP16 matrix products (GGML_HEXAGON_MM_SELECT=2) unless the
+/// variable is set already. Measured on GenieX v0.13.0 (Snapdragon X, 14 Dec 2026): against its default (8-bit
+/// weights and activations) the FP16 products were closer to the CPU path (KL 4.1e-3 v 4.9e-3) and the fastest at a
+/// 16K prompt. Called with set_dsp_path, first thing in main, for the same reason.
+pub fn set_mm_select() {
+    if !crate::switches::on("TORC_NPU") || std::env::var_os("GGML_HEXAGON_MM_SELECT").is_some() {
+        return;
+    }
+    // SAFETY: called before the program starts a thread
+    unsafe { std::env::set_var("GGML_HEXAGON_MM_SELECT", "2") };
+    // Windows: the C runtime keeps its own copy of the environment, which the backend's getenv reads
+    #[cfg(windows)]
+    {
+        let (n, v) = (CString::new("GGML_HEXAGON_MM_SELECT").unwrap(), CString::new("2").unwrap());
+        // SAFETY: two valid C strings, which the C runtime copies
+        unsafe { _putenv_s(n.as_ptr(), v.as_ptr()) };
+    }
+}
+
 /// Points ADSP_LIBRARY_PATH at the NPU's ggml folder (TORC_NPU_DIR, else the default), unless it is set already: the
 /// DSP side of the Hexagon backend (libggml-htp-v73.so) is found through it, read with the C runtime's getenv. Each
 /// program calls this first thing in main, while it has one thread: changing the environment once other threads run

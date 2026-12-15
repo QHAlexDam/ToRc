@@ -91,8 +91,30 @@ unsafe extern "system" {
 /// First thing in each program's main, while it has one thread: points the NPU's DSP loader at its libraries
 /// (ADSP_LIBRARY_PATH, see ggml::set_dsp_path). Does nothing where there is no NPU tier.
 pub fn set_npu_env() {
+    set_modes();
     #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
-    kernels::ggml::set_dsp_path();
+    {
+        kernels::ggml::set_dsp_path();
+        kernels::ggml::set_mm_select();
+    }
+}
+
+/// The modes, as switches a mode sets unless the run gave them itself. Nothing here touches the default: with no
+/// mode asked for a run is bit-identical to the release before it.
+/// - TORC_CPU_FAST=1: the changes that read faster for a rounding-level cost (judged against the model's BF16
+///   original, 15 Dec 2026: 0.374 and 0.375 nats against the 3-bit file's own 0.372): Qwen4's indexer in int8
+///   (TORC_QSA_IX=i8) and its attention over an int8 copy of the cache (TORC_ATTN_Q8=1).
+/// - TORC_NPU=1: the same two, since a run with the NPU is not bit-exact anyway and they are worth more there.
+fn set_modes() {
+    let default = |name: &str, value: &str| {
+        if !switches::given(name) {
+            switches::set(name, value)
+        }
+    };
+    if switches::on("TORC_CPU_FAST") || switches::on("TORC_NPU") {
+        default("TORC_QSA_IX", "i8");
+        default("TORC_ATTN_Q8", "1");
+    }
 }
 
 /// Starts the compute pool: one worker per core, each pinned to its core. Left unpinned, Windows moves the workers

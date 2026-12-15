@@ -256,6 +256,25 @@ impl Npu {
         Some(self.w.len() as i32 - 1)
     }
 
+    /// Whether the runtime takes a product whose weight is held in ggml type `ty`, asked on metadata tensors before
+    /// anything is uploaded (the tier asks for each of NATIVE_EXT's types, to send a weight as it is instead of as a
+    /// Q8_0 copy only where the runtime really takes it).
+    pub fn takes(&self, ty: i32) -> bool {
+        let f = &self.g.f;
+        let c = self.g.meta_ctx(4, false);
+        if c.is_null() {
+            return false;
+        }
+        // SAFETY: a metadata context made here; 256 columns are whole blocks of every quantised type
+        unsafe {
+            let w = (f.ggml_new_tensor_2d)(c, ty, 256, 32);
+            let x = (f.ggml_new_tensor_2d)(c, ggml::F32, 256, 32);
+            let ok = !w.is_null() && !x.is_null() && (f.ggml_backend_supports_op)(self.g.be, (f.ggml_mul_mat)(c, w, x));
+            (f.ggml_free)(c);
+            ok
+        }
+    }
+
     /// Whether the backend takes a product of weight i by n vectors.
     fn supports(&self, i: usize, n: usize) -> bool {
         let f = &self.g.f;

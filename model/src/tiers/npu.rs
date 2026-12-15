@@ -73,11 +73,22 @@ mod imp {
         "ffn_down.weight",
     ];
 
-    /// TORC_NPU_NATIVE=1 (with a runtime that takes them, GenieX v0.13.0's): a weight in one of these types goes to the
-    /// NPU as it is instead of as a Q8_0 copy (exact, and smaller). Off by default: the older runtime refuses them.
+    /// The types of NATIVE_EXT this runtime takes, one bit a ggml type: asked once the NPU is open (build), since an
+    /// older runtime (GenieX v0.8.0's) refuses them and a newer one (v0.13.0's) takes them.
+    static NATIVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+    /// Whether a weight of this type goes to the NPU as it is instead of as a Q8_0 copy (exact, and smaller): when
+    /// the runtime says it takes the type (NATIVE). TORC_NPU_NATIVE=0 keeps the copies; =1 sends every type of
+    /// NATIVE_EXT whatever the runtime said (as before 15 Dec 2026, when this was off unless asked for).
     fn native_ext(ty: u32) -> bool {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_NPU_NATIVE"));
-        *ON && kernels::npu::NATIVE_EXT.contains(&(ty as i32))
+        if !kernels::npu::NATIVE_EXT.contains(&(ty as i32)) {
+            return false;
+        }
+        match crate::switches::get("TORC_NPU_NATIVE").as_deref() {
+            Some("0") => false,
+            Some(_) => true,
+            None => NATIVE.get().is_some_and(|m| (m >> ty) & 1 == 1),
+        }
     }
 
     /// TORC_NPU_EXACT (default on; 0 turns it off): IQ3_XXS and IQ3_S experts go to the NPU as exact Q6_K copies
@@ -316,6 +327,15 @@ mod imp {
             Ok(None) => return Err(String::new()),
             Err(e) => return Err(e),
         };
+        // which of the wider types this runtime takes as they are (native_ext)
+        let mask = kernels::npu::NATIVE_EXT.iter().filter(|&&ty| npu.takes(ty)).fold(0u64, |m, &ty| m | (1 << ty));
+        if NATIVE.set(mask).is_ok() && !crate::switches::given("TORC_NPU_NATIVE") {
+            eprintln!(
+                "npu: the runtime takes {} of {} wider weight types as they are",
+                mask.count_ones(),
+                kernels::npu::NATIVE_EXT.len()
+            );
+        }
         // TORC_NPU_PARCOPY=1: the copies in and out of a big graph over the pool. Off by default: at 13K on box2 it
         // took the copies from 7.2 s to 6.0 s of a ~110 s prompt and the prompt no faster (the NPU's buffer is the
         // limit, not one thread), 14 Dec 2026. Not with TORC_NPU_ASYNC, whose helper thread starts graphs

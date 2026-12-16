@@ -624,6 +624,13 @@ thread_local! {
     static LAST_US: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The worker's time for the control_later requests whose replies this thread has read since later_us.
     static LATER_US: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How long recv_with_hidden waited for its replies' first bytes on this thread, since first_us (microseconds).
+    static FIRST_US: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's wait for the first bytes of its recv_with_hidden replies since the last call, in microseconds.
+pub fn first_us() -> u32 {
+    FIRST_US.with(|l| l.replace(0))
 }
 
 /// The worker's time for this thread's control_later requests read since the last call, in microseconds.
@@ -765,8 +772,10 @@ pub fn recv_any(s: &mut TcpStream) -> Result<Vec<f32>> {
 /// A reply that also carries the out-normed hidden rows after the logits (want | WANT_HIDDEN): the logits go into `out`
 /// and the rest into `hidden` (whose length the caller sets).
 pub fn recv_with_hidden(s: &mut TcpStream, out: &mut [f32], hidden: &mut [f32]) -> Result<()> {
+    let t0 = std::time::Instant::now();
     drain(s)?;
     let us = read_u32(s).map_err(io)?;
+    FIRST_US.with(|l| l.set(l.get() + t0.elapsed().as_micros() as u32));
     LAST_US.with(|l| l.set(us));
     WORKER_US.fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);
     TRIP[1].fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);

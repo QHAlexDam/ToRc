@@ -667,7 +667,7 @@ impl Npu {
     }
 
     /// A hyper-connection mixer as one graph, with its input and outputs used in place (no copy in or out):
-    /// g = up silu(inv down x), with silu from tanh (z (1 + tanh(z / 2)) / 2: the ops the backend is known to take), and
+    /// g = up silu(inv down x), with silu from tanh (z (1 + tanh(z / 2)) / 2: the ops the backend takes), and
     /// inj = inject x when inj >= 0. Nothing is computed yet: the caller writes the n x cols input at the returned x,
     /// calls mix_compute, reads g and inj (and x again) in place, then calls mix_close. None, with nothing opened, when
     /// a graph is in flight, the library gives no host addresses, the backend does not take the ops or the graph cannot

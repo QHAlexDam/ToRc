@@ -77,7 +77,7 @@ impl Extras<'_> {
 
 /// The first stage's results for one call: per (page, token, query head), with pages counted from the call's first
 /// page, the largest score and the weight sum (`stat`, two numbers) and the weighted value sum (`acc`, head_dim
-/// numbers). A store for part of a call holds tokens j0..j0 + n and query heads h0..h0 + n_head (run_block's own: 0, 0).
+/// numbers). A store for part of a call holds tokens j0..j0 + n and query heads h0..h0 + n_head (run_block's: 0, 0).
 struct Partials {
     stat: SyncPtr<f32>,
     acc: SyncPtr<f32>,
@@ -3012,7 +3012,7 @@ mod neon {
         }
     }
 
-    /// Eight sixteen-bit integers as half-precision floats (SCVTF on .8h, exact for an int8's range). The half-precision
+    /// Eight 16-bit integers as half-precision floats (SCVTF on .8h, exact for an int8's range). The half-precision
     /// registers here are held as uint16x8_t: the bits, which only these instructions read as floats.
     #[inline]
     #[target_feature(enable = "fp16")]

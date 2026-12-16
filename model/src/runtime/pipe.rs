@@ -381,6 +381,8 @@ fn reconnect_with(resume: bool) -> Result<()> {
     // the old connection is shut first, because the worker serves a lane on one connection at a time and only answers
     // the new hello once the old one has ended
     let _ = l.s.lock().unwrap_or_else(|p| p.into_inner()).shutdown(std::net::Shutdown::Both);
+    // the empty replies control_later left unread were on the old connection: none will come on the new one
+    LATER.with(|c| c.set(0));
     // a link that drops usually comes back within seconds to a minute, so keep trying for about a minute; a refusal
     // (another model or protocol) is final
     let mut tries = 0;
@@ -567,8 +569,8 @@ pub fn trip_add(wall_us: u64) {
 pub const OP_BEGIN: u32 = 16;
 /// Where OP_COMMIT carries the count kept: from bit 16 up, clear of every op bit (OP_LOAD is 256, so a field starting
 /// at bit 8 would turn odd counts into loads). It shares bits 16.. with TOPK_SHIFT: KEPT only rides on OP_COMMIT (which
-/// has no tokens) and TOPK only on a one-token logits request (mode 1); the worker refuses a TOPK on anything else
-/// (Model::hc_back).
+/// has no tokens) and TOPK only on a one-token logits request (mode 1) or an hc model's block with every row's logits
+/// (mode 2); the worker refuses a TOPK on anything else (Model::hc_back).
 pub const KEPT_SHIFT: u32 = 16;
 pub const OP_COMMIT: u32 = 8;
 /// Control request: send back the states of the worker's layers (KV and DeltaNet), packed in f32 words.

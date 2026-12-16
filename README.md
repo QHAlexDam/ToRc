@@ -7,7 +7,8 @@
 ***New in 0.1.16: Qwen4-35B-A3B reads up to 250 tokens a second and writes up to 34 on one Snapdragon X mini PC,
 reads up to 423 on two of them with their NPUs, and reads up to 120 and writes up to 30 on a Core i9-13900K. Qwen3.8
 Flash Next, a 107 GB model, reads 18 to 70% faster on two boxes than in 0.1.15. Qwen4 drafts its replies with its own
-draft block, on one box or two, and a Fast mode switch trades bit-exactness for speed.***
+draft block, on one box or two, and a Fast mode switch gives up the slightest bit of exactness for speed (for
+Qwen4-35B-A3B, a KL divergence of 0.382 against Qwen's own BF16 weights, where the default measures 0.372).***
 
 *By Rendeverance.*
 

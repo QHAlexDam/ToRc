@@ -103,9 +103,9 @@ Change one thing at a time and measure each change (section 7). In this order:
    Qwen3.6-35B and the other Qwen3.5 / 3.6 MoE models (arch `qwen35moe`) and off for the rest; try `1` on them.
    Any machine: `TORC_ATTN_FAST=1` (fast attention) reads long prompts faster. It should stay accurate (scores within
    about 3e-5 of the largest) but is still in testing: off by default, replies can differ a little.
-   Qwen4 (`qwen4exp`): `TORC_CPU_FAST=1` is fast mode: int8 attention and indexer scores and, on ARM, the mixers'
-   input at 8 bits (`TORC_MIX_PLANES=1`). Reads a long prompt 5 to 9% faster on the CPU and writes about 7% faster
-   with drafts; not bit-exact (0.382 nats from the BF16 original against 0.372 without it). Off by default; it may be
+   Qwen4 (`qwen4exp`): `TORC_CPU_FAST=1` is fast mode: on ARM, int8 attention and indexer scores and the
+   mixers' input at 8 bits (`TORC_MIX_PLANES=1`); on x86 only the indexer, which measured no faster there. On a
+   Snapdragon X the GSQ file reads 9 to 25% faster on the CPU, more on long prompts; not bit-exact (0.382 nats from the BF16 original against 0.372 without it). Off by default; it may be
    on together with the NPU. A `qwen4exp` file drafts with its own draft block by default (`TORC_MTP=0`: off).
 4. Snapdragon X NPU: `TORC_NPU=1` reads prompts faster. torc-server counts the experts in use and the NPU takes the most
    used ones from the next load on (the first session is slower than later ones; `TORC_NPU_HOT=0` turns that off). On

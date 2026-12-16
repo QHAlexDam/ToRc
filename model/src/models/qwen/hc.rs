@@ -1457,7 +1457,7 @@ pub fn hc_mix(
         w.need(name).ok().map(|t| t.data.as_ptr() as usize)
     };
     let inj_at = mx.inj.as_ref().map(&at);
-    // TORC_NPU_INJ=0: the inject stays on the CPU, on the quantised streams (the path before 14 Dec 2026)
+    // TORC_NPU_INJ=0: the inject stays on the CPU, on the quantised streams (the path before 0.1.16)
     static NPU_INJ: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_NPU_INJ", "0"));
     let npu_all = *NPU_INJ && !mix_exact() && {
         let mut ps = vec![at(&mx.down), at(&mx.up)];

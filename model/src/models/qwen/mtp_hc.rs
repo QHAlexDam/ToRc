@@ -25,7 +25,7 @@ use format::{BlockKind, Result, err};
 use kernels::{Q8, QK, ops as kops};
 
 /// Whether a model whose file carries its own block uses it without TORC_MTP_FILE (set_own_default): torc-server does,
-/// on one machine and as the main of two (15 Dec 2026: the same replies on a CPU pair, writing 25 -> 33 to 38
+/// on one machine and as the main of two (measured: the same replies on a CPU pair, writing 25 -> 33 to 38
 /// tokens/s). Code drafts 2.4 tokens a pass with it and writes a third faster (Qwen4 GSQ, Snapdragon X), with the
 /// same text.
 static OWN_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

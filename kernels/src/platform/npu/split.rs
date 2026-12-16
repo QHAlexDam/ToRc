@@ -553,7 +553,7 @@ impl Npu {
             // (tensor, source, bytes); with the pool (set_par) and ggml_get_data, the graph's own tensors (gallocr's,
             // never tiled weights) are written straight at their host addresses in pieces over the pool: what
             // ggml_backend_tensor_set does for them is one memcpy, but it is not safe to call from several threads
-            // (heap corruption on GenieX 0.13, 14 Dec 2026)
+            // (heap corruption on GenieX 0.13)
             let jobs: Vec<(usize, usize, usize)> =
                 g.iter().zip(&xs).map(|(x, &xt)| (xt as usize, x.x as usize, (f.ggml_nbytes)(xt))).collect();
             let total: usize = jobs.iter().map(|j| j.2).sum();

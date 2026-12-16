@@ -1415,7 +1415,7 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
     const QSA_CHUNK: usize = 256;
     let chunks = (p0 + n) / kp / QSA_CHUNK + 1;
     let scp = SyncPtr::new(&mut kv.ix_sc);
-    // TORC_QSA_IX=i8 (a switch, off by default, his 14 Dec ruling): the scores from int8 copies of the queries (per
+    // TORC_QSA_IX=i8 (a switch, off by default): the scores from int8 copies of the queries (per
     // token and head) and the pooled keys (per pool), each with its own scale, summed in i32. Not the same bits as the
     // f32 path, so a pick can flip at a near tie: checked by KL against the default, never on by default. The keys'
     // int8 rows are the cache's copy (the same numbers, no longer made again on every call), and a pool's integer

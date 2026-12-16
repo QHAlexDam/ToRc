@@ -2136,7 +2136,7 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
         "moe.pkkx",
     );
     // the grid IQ types, IQ3_S, IQ4_XS, Q6_K and a laid-out Q3_K by SMMLA (use_q6e) for gate and up too, as for down:
-    // the same bits as the dot kernels (parity tests). Before 14 Dec 2026 only down had its vectors packed, so a GSQ
+    // the same bits as the dot kernels (parity tests). Before 0.1.16 only down had its vectors packed, so a GSQ
     // Qwen4's IQ3_XXS gate and up ran on the SDOT kernels at about half down's rate
     let (g6off, pk6x) = pack_jobs_6(
         jobs.iter().map(|j| (true, [j.mats[0].ty, j.mats[1].ty], j.toks.len())),

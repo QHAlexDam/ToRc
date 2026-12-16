@@ -219,7 +219,7 @@ fn load_lib(dir: &str) -> Result<impl Fn(&CStr) -> *const c_void, String> {
 }
 
 /// With the NPU tier on, asks the Hexagon backend for its FP16 matrix products (GGML_HEXAGON_MM_SELECT=2) unless the
-/// variable is set already. Measured on GenieX v0.13.0 (Snapdragon X, 14 Dec 2026): against its default (8-bit
+/// variable is set already. Measured on GenieX v0.13.0 (Snapdragon X): against its default (8-bit
 /// weights and activations) the FP16 products were closer to the CPU path (KL 4.1e-3 v 4.9e-3) and the fastest at a
 /// 16K prompt. Called with set_dsp_path, first thing in main, for the same reason. (abliter8's Qwen4Snap35B runs the
 /// backend this way, IP-549 step 19; MIT.)

@@ -1460,7 +1460,7 @@ impl Model {
             self.hidden.extend_from_slice(&self.hcm.as_ref().unwrap().res[..n * d]);
             // a server's prompt read under log_hidden: these rows go to the log too, so the MTP block can be filled
             // over the prompt and draft on one machine. Without this only the pipelined path logged them, and a
-            // one-box server announced drafts and never drafted (mtp_fill found an empty log; 14 Dec 2026)
+            // one-box server announced drafts and never drafted (mtp_fill found an empty log)
             if let Some((start, log)) = self.hidden_log.as_mut() {
                 if log.is_empty() || *start as usize + log.len() / d != pos0 as usize {
                     *start = pos0;

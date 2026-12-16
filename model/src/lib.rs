@@ -102,14 +102,14 @@ pub fn set_npu_env() {
 /// The modes, as switches a mode sets unless the run gave them itself. Nothing here touches the default: with no
 /// mode asked for a run is bit-identical to the release before it.
 /// - TORC_CPU_FAST=1: the changes that read faster for a rounding-level cost (judged against the model's BF16
-///   original, 15 Dec 2026: 0.374 and 0.375 nats against the 3-bit file's own 0.372): Qwen4's indexer in int8
+///   original: 0.374 and 0.375 nats against the 3-bit file's own 0.372): Qwen4's indexer in int8
 ///   (TORC_QSA_IX=i8) and its attention over an int8 copy of the cache (TORC_ATTN_Q8=1); and the Qwen4 mixers'
 ///   input on one 8-bit plane (TORC_MIX_PLANES=1, ARM; as llama.cpp's Q8_0 activations): 0.382 nats, and 7% of the
 ///   write with drafts (36.6 -> 39.4 tokens/s on a 3,000-token code reply, Qwen4 GSQ, a Snapdragon X).
 /// - TORC_NPU=1: the indexer and the attention as above (not the mixers' plane: that is fast mode's alone, and both
 ///   modes may be on together), since a run with the NPU is not bit-exact anyway and they are worth more there, and
 ///   Qwen4's delta-net state held scaled (TORC_REC_SIGMA=1): 5% of the read with the NPU (235-241 -> 247-254
-///   tokens/s on a Snapdragon X, Qwen4 GSQ, 15 Dec 2026) and nothing on the CPU alone, where it stays off.
+///   tokens/s on a Snapdragon X, Qwen4 GSQ) and nothing on the CPU alone, where it stays off.
 fn set_modes() {
     let default = |name: &str, value: &str| {
         if !switches::given(name) {

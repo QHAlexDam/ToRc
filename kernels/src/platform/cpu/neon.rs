@@ -4235,7 +4235,7 @@ pub fn delta_rule_f32(
         let sp: *const f32 = src.map_or(mp as *const f32, |s| s.as_ptr());
         let mut j0 = 0;
         // the group size is a constant in each call of f32_rows, so its accumulators stay in registers (a group size
-        // known only at run time kept them on the stack: about 3x slower, 14 Dec 2026). The same operations per row
+        // known only at run time kept them on the stack: about 3x slower). The same operations per row
         while j0 < rr {
             f32_rows::<R>(sp, mp, k.as_ptr(), q.as_ptr(), v, o, j0, alpha, beta, q_scale, dim);
             j0 += R;

@@ -181,8 +181,8 @@ function openLoader() {
         toggle(s.fast, (v) => setSettings({ fast: v })),
         'Off, the engine is bit-exact: the same numbers as every release before it. On, it uses the changes that ' +
         'read faster and move the result by less than the model’s own quantisation does (today, on the Qwen4 ' +
-        '35B: the indexer, the attention cache and the mixers’ input in 8-bit integers). With the NPU on ' +
-        'the first two are already in use, and this switch adds the third.',
+        '35B on ARM: the indexer, the attention cache and the mixers’ input in 8-bit integers; on x86 only the ' +
+        'indexer). With the NPU on the first two are already in use, and this switch adds the third.',
       ),
       row(
         'GPU for long prompts',

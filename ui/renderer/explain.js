@@ -69,8 +69,9 @@ window.EXPLAIN = {
     'under Ubuntu, so it’s worth a try there.',
   TORC_CPU_FAST:
     'Fast mode: set 1 and the engine uses the changes that read faster for a rounding-level cost (on the ' +
-    'Qwen4 35B, the indexer, the attention cache and the mixers’ input in 8-bit integers). Off, it is ' +
-    'bit-exact. The Load screen’s Fast mode switch sets this for you, and may be on together with the NPU.',
+    'Qwen4 35B on ARM, the indexer, the attention cache and the mixers’ input in 8-bit integers; on x86 only ' +
+    'the indexer). Off, it is bit-exact. The Load screen’s Fast mode switch sets this for you, and may be on ' +
+    'together with the NPU.',
   TORC_ATTN_FAST:
     'Fast attention: set 1 and long prompts read faster. It should stay accurate (its scores differ from the ' +
     'default by about 3e-5 of the largest), but I’m still testing it, so it’s off by default and replies ' +

@@ -225,7 +225,7 @@ pub fn tuned_block() -> Option<usize> {
 
 /// The tuned long-prompt block in a tune file's contents `v` for the layout `lay`: (block, from), a prompt of `from`
 /// tokens or more being read in blocks of `block`. torc-tune measures it on two machines, where the best block for
-/// a long prompt is bigger than the best for a short one (Qwen4 GSQ, two Snapdragon X with the NPU, 15 Dec 2026: 128
+/// a long prompt is bigger than the best for a short one (Qwen4 GSQ, two Snapdragon X with the NPU: 128
 /// reads a 584-token prompt 5% faster than 512, and 512 reads 4K and 16K 27% faster than 128). It stands only beside
 /// the short block it was raced against (`block`): after TORC_BLOCK or a new tune it is passed over.
 fn long_block_in(v: &Value, lay: &str, block: usize) -> Option<(usize, usize)> {

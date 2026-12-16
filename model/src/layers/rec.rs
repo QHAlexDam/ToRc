@@ -968,7 +968,7 @@ fn rec_core(
         // Only a prompt's blocks: the scaled state rounds differently from the plain step, so with it on short
         // blocks too a reply's bits depended on how its tokens fell into the drafts' verify passes (2 to 17 rows,
         // sized by the planner from measured times), and the same request gave a different reply each run (found
-        // 15 Dec 2026: three hashes in three runs; without the switch, or without drafts, one). A reply's passes
+        // in testing: three hashes in three runs; without the switch, or without drafts, one). A reply's passes
         // now take the plain step whatever their size
         const SIGMA_MIN: usize = 32;
         static SIGMA: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_REC_SIGMA"));

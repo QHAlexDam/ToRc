@@ -79,7 +79,7 @@ mod imp {
 
     /// Whether a weight of this type goes to the NPU as it is instead of as a Q8_0 copy (exact, and smaller): when
     /// the runtime says it takes the type (NATIVE). TORC_NPU_NATIVE=0 keeps the copies; =1 sends every type of
-    /// NATIVE_EXT whatever the runtime said (as before 15 Dec 2026, when this was off unless asked for).
+    /// NATIVE_EXT whatever the runtime said (as before 0.1.16, when this was off unless asked for).
     fn native_ext(ty: u32) -> bool {
         if !kernels::npu::NATIVE_EXT.contains(&(ty as i32)) {
             return false;
@@ -338,7 +338,7 @@ mod imp {
         }
         // TORC_NPU_PARCOPY=1: the copies in and out of a big graph over the pool. Off by default: at 13K it
         // took the copies from 7.2 s to 6.0 s of a ~110 s prompt and the prompt no faster (the NPU's buffer is the
-        // limit, not one thread), 14 Dec 2026. Not with TORC_NPU_ASYNC, whose helper thread starts graphs
+        // limit, not one thread). Not with TORC_NPU_ASYNC, whose helper thread starts graphs
         if crate::switches::on("TORC_NPU_PARCOPY") && !crate::switches::on("TORC_NPU_ASYNC") {
             npu.set_par(par_copy);
         }
@@ -355,7 +355,7 @@ mod imp {
                     let (cols, rows) = t.shape();
                     // a type the NPU does not take goes up as a Q8_0 copy, still found by the mapped matrix's address:
                     // Q5_0 (a GGUF's shared experts) and IQ4_NL exactly, the K-quants, IQ4_XS and BF16 by requantising
-                    // (as the hot experts already are). Before 14 Dec 2026 only Q5_0 was copied, so a GSQ Qwen4's
+                    // (as the hot experts already are). Before 0.1.16 only Q5_0 was copied, so a GSQ Qwen4's
                     // delta-net, ssm_out and attention products (Q4_K/Q5_K/IQ4_XS/BF16) never reached the NPU
                     let native = matches!(t.t.ty, 0 | 1 | 2 | 8 | 14) || native_ext(t.t.ty);
                     let copy_ok =

@@ -365,7 +365,7 @@ impl Engine {
             let rows = log.len() / dm;
             if rows > 0 && s0 as usize == start && start + rows == last {
                 // rows before the last: token q + 1 with q's streams. Their keys and values only, and a long
-                // prompt's tail only, as on one machine (Model::mtp_fill); before 15 Dec 2026 this ran the block's
+                // prompt's tail only, as on one machine (Model::mtp_fill); before 0.1.16 this ran the block's
                 // whole layer over every prompt row
                 self.m.mtp_fill(&ids[start + 1..start + rows + 1], &log[..rows * dm], start as u32)?;
             }
@@ -759,7 +759,7 @@ impl Engine {
         // chunk and reads it again, up to 3 times a chunk, instead of failing the prompt. 0 reads it in one piece.
         // Each checkpoint drains the pipeline (the worker finishes while this machine waits, then waits while this one
         // starts again), which cost a 16K prompt 10 to 14% at the earlier default of 4096 (two Snapdragon X with the
-        // NPU, Qwen4 GSQ, 15 Dec 2026: 394 tokens/s against 433 at block 512 and 450 at 1024 without it), so a chunk is
+        // NPU, Qwen4 GSQ: 394 tokens/s against 433 at block 512 and 450 at 1024 without it), so a chunk is
         // now 16384: a dropped link re-reads more, a prompt that long reads faster
         let ckn = crate::switches::num::<usize>("TORC_CHECKPOINT").unwrap_or(16384);
         // a checkpoint is also taken at the start of each piped stretch of TORC_CHECKPOINT_MIN tokens or more (default

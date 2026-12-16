@@ -265,7 +265,7 @@ The llvm-mingw build imports `libunwind.dll`: ship it beside the executables.
 
 ## Running
 
-The programs you use:
+The programs:
 
 - `torc-server <model> [port] [threads] [ctx] [name]`: the chat server
 - `torc-tune <model> [threads] [ctx]`: measures this machine once and keeps the fastest settings
@@ -316,16 +316,6 @@ A new request goes to the slot that already holds its chat. On one machine two c
 two machines ([TWO-BOX.md](TWO-BOX.md)) two chats write about one and a half times as fast as one. On the CPU every
 reply is the same text as that chat alone. `/slots` shows each slot.
 
-Gemma 4 and gpt-oss go through the same server and the same three APIs, with tool calls in each model's own format
-and chats saved by the same rules. Their whole state is the attention cache, so a saved chat can be picked up at any
-point and there is no system-prompt mark. They sample as every other model does, and Gemma 4 always answers without
-thinking.
-Gemma doesn't save chats on the whole-NPU tier (`TORC_NPU=pure`), where the cache lives on the NPU. Gemma 4's output
-head is requantised to Q4_0 at load, fewer bytes a token than the file's Q6_K, so its logits are not the file's:
-`TORC_HEAD=file` keeps the file's head, `q8_0` takes the middle way.
-
-Inkling 2 Mini goes through the same server too, on one machine or two. Its chats are saved on disk on one machine for
-now; with two, a chat that comes back is read again. It has no system-prompt mark yet.
 
 ## Roadmap
 
@@ -339,7 +329,6 @@ now; with two, a chat that comes back is read again. It has no system-prompt mar
   it: after unzipping, run `xattr -dr com.apple.quarantine <the ToRc folder>` in Terminal. If you have a Mac, I'm
   eager to hear from you: please test it and get in touch.
 - Experts on the GPU. Today the GPU only takes a share of a long prompt's attention.
-- NPU and GPU together carrying the prompt with the CPU nearly free.
 - Running on the NPU and GPU alone (integrated or discrete), leaving the CPU to you, so the machine stays usable
   while the model works. This needs the experts on the GPU first.
 - Economy mode on Snapdragon: the model run on the NPU alone, for less heat and less power. In a first test with
@@ -348,17 +337,14 @@ now; with two, a chat that comes back is read again. It has no system-prompt mar
 - One copy of the NPU's hot experts instead of two (about 1 GB back on a 32 GB machine).
 - Intel and AMD NPUs. Today ToRc supports the Snapdragon X NPU. I have no Intel or AMD NPU machine to build on, so I'm
   looking for contributors with that hardware to work with me on it: if you have one, please get in touch.
-- A fast attention option for long prompts, offered only once its agreement with the exact path is measured at longer
-  contexts and the quality is acceptable. Done for Qwen4 on ARM in 0.1.16: Fast mode scores its attention in 8-bit
-  integers, measured against Qwen's own BF16 weights (0.382 nats against 0.372 for the default). Other models to come.
 - ~~Several replies written at once.~~ Done in 0.1.13: `TORC_SLOTS=N` holds N chats on one loaded model, and over two
   boxes two chats wrote about 43 tokens a second between them; in 0.1.16, 63 by the clock in fast mode
   and 57 in the default mode.
 - File tools: the model writing files into the workspace folder, asking you before each write, built as ToolFunnel
   tools.
 - ~~Vision: models that read images, and pictures in the desktop app's chats.~~ Done: Qwen3.6-35B-A3B reads pictures
-  with its vision file, and the app attaches them to a chat.
-- Speech and audio: talking to a model and hearing it reply, and models that take audio in.
+  with its vision file, and the app attaches them to a chat - more models to follow.
+- Speech and audio: talking to a model and hearing it reply, and models that take audio in
 
 ## Licence
 

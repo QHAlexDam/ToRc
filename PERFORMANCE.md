@@ -168,6 +168,10 @@ for the expert cache, and writing falls below 1 token a second). Same settings a
 | | short | 1k | 4k | 8k | 16k | 32k | Version |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | CPU | 29.5 / 9.1 | 31.2 / 7.7 | 30.7 / 7.4 | 28.3 / 7.0 | 29.0 / 7.4 | 28.0 / 9.3 | ToRc 0.1.16 |
+| CPU | - | - | 30.0 / 7.1 | - | 28.2 / 7.2 | - | ToRc 0.1.15 |
+
+0.1.15 was measured at 4k and 16k only, the same day. On one box this model waits mostly on the SSD, so the two
+releases are close.
 
 **Workstation: Core i9-13900K (8P + 16E), 96 GB DDR5-6000, 16 threads**
 

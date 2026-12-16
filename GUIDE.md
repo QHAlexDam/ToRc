@@ -29,6 +29,50 @@ For a feel of the speed, the Qwen3.6-35B (Q4_0) on one Snapdragon X mini PC with
 - Node.js 18 or newer for the benchmark script. Nothing to `npm install`.
 - For the NPU: a ggml build with the Hexagon backend (the GenieX CLI installs one) - point `TORC_NPU_DIR` at it if it isn't in the default folder. On Linux that is llama.cpp built with its Hexagon backend (`libggml.so`, with its backends and the Hexagon libraries beside it); the default folder there is `/usr/local/lib`. If the NPU stops opening after a run that crashed, reload the kernel's driver (`rmmod fastrpc && modprobe fastrpc`) or restart: a session that ended badly can leave it unable to open another. The driver also keeps the memory of each session's NPU buffers until the machine restarts (about 1 GB, or 3 GB with the most hot experts), so after a few sessions restart before you measure anything. A model that fits is mapped whole, so it needs its own size free as well: look at `MemAvailable` in `/proc/meminfo` before loading a big one.
 
+### The NPU on Linux, step by step
+
+This is how a tester ran it on a Snapdragon X mini PC under Linux (the same box as ours, kernel 7.3 for the X1E). We
+build and measure on Windows, so treat it as a working recipe, not a supported install.
+
+1. **Check the driver.** The kernel's `fastrpc` module must be loaded and the NPU's device must be there:
+   `lsmod | grep fastrpc` and `ls /dev/fastrpc-cdsp`. If either is missing, your kernel or distribution does not
+   expose the NPU yet, and nothing below will help.
+2. **Build llama.cpp with its Hexagon backend.** ToRc does not ship the NPU's libraries; it uses the ones a llama.cpp
+   Hexagon build makes. Follow llama.cpp's own guide, `docs/backend/snapdragon/linux.md` in its repository. In short,
+   on any machine with Docker, from a llama.cpp checkout:
+   ```
+   docker run -it --rm -u $(id -u):$(id -g) --volume $(pwd):/workspace --platform linux/amd64 ghcr.io/snapdragon-toolchain/arm64-linux:v0.8
+   cp docs/backend/snapdragon/CMakeUserPresets.json .
+   cmake --preset arm64-linux-snapdragon-release -B build-snapdragon
+   cmake --build build-snapdragon -j $(nproc)
+   cmake --install build-snapdragon --prefix pkg-linux
+   ```
+   (the first line starts the toolchain's container, the rest run inside it). Their `scripts/snapdragon/build.py`
+   does the same in one step.
+3. **Put the libraries in one folder on the Snapdragon box,** for example `/opt/llama/lib`: copy everything from
+   `pkg-linux/lib`. ToRc loads `libggml-base.so` and `libggml.so` from that folder, and the backend loads its DSP
+   side (`libggml-htp-v73.so` on a Snapdragon X) from it too. The tester's working folder held `libggml.so`,
+   `libggml-base.so`, `libggml-hexagon.so`, `libggml-htp-v73.so` (and the v75 to v85 files), and `libcdsprpc.so`,
+   the library that talks to the driver. If `libcdsprpc.so` is not in the package, look for it in your
+   distribution's packages for the Snapdragon X and put it in the same folder.
+4. **Build ToRc** on the box: `cargo build --release --workspace` (with g++ installed, see Building below).
+5. **Run with the NPU on,** pointing ToRc at the folder:
+   ```
+   TORC_NPU=1 TORC_NPU_DIR=/opt/llama/lib ./target/release/torc-server models/your-model.torc 8080
+   ```
+   ToRc sets `ADSP_LIBRARY_PATH` to the same folder itself unless you have set it. If the NPU came up, the server
+   prints `npu: N dense products and M hot experts on the NPU (...)` while it loads. If it prints `npu: not used: ...`, the reason follows:
+   usually a library that is not in the folder, or the driver in the state described below.
+6. **The first session only counts, the second one uses it.** The NPU's hot experts are picked from a usage file
+   ToRc writes while a model runs, so the first session with a model runs without them. Measure from the second.
+7. **When it stops opening.** A run that crashed or was killed while the NPU was busy can leave the driver unable to
+   open another session (`failed to open session ... error 0xffffffff`): run `sudo rmmod fastrpc && sudo modprobe
+   fastrpc`, or restart. The driver also keeps each session's NPU memory until the machine restarts, so after a
+   few sessions, restart before you measure. If a big model fails to map its buffers, `TORC_NPU_MAX_MB` caps what
+   goes to the NPU and leaves the rest on the CPU.
+8. **Threads.** On Linux, pinning the CPU threads (`TORC_PIN=1`) has been faster on a Snapdragon X; try it with and
+   without.
+
 ## Building
 
 ```

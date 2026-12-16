@@ -4,8 +4,10 @@
 
 [![CI](https://github.com/Rendeverance/ToRc/actions/workflows/ci.yml/badge.svg)](https://github.com/Rendeverance/ToRc/actions/workflows/ci.yml) [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#licence) [![Release](https://img.shields.io/github/v/release/Rendeverance/ToRc)](https://github.com/Rendeverance/ToRc/releases/latest) [![Works with ToolFunnel](https://img.shields.io/badge/works%20with-ToolFunnel-8250df)](https://github.com/Rendeverance/toolfunnel)
 
-***Now supports fast IQ quants (IQ1_M to IQ4_XS) on ARM and x86, Qwen4-35B-A3B (ISTA's GSQ-RCO IQ3 too),
-Qwen3.6-35B vision, Inkling 2 Mini and Ling-3.0-tiny***
+***New in 0.1.16: Qwen4-35B-A3B reads up to 250 tokens a second and writes up to 34 on one Snapdragon X mini PC,
+reads up to 423 on two of them with their NPUs, and reads up to 120 and writes up to 30 on a Core i9-13900K. Qwen3.8
+Flash Next, a 107 GB model, reads 18 to 70% faster on two boxes than in 0.1.15. Qwen4 drafts its replies with its own
+draft block, on one box or two, and a Fast mode switch trades bit-exactness for speed.***
 
 *By Rendeverance.*
 
@@ -130,26 +132,38 @@ The traffic isn't encrypted, so keep it to a network you trust. Run Auto-tune on
 
 ## How fast
 
-Qwen3.6-35B-A3B Q4_0, **<ins>a 4k-token prompt</ins>** and a 128-token reply, in tokens a second as the server times them.
+**Qwen4-35B-A3B on two Snapdragon X mini PCs: up to 423 tokens a second reading (a 16k-token prompt), and 63
+writing with two conversations at once in fast mode (1,024 tokens over the time both took; 67 adding each
+conversation's own speed).**
 
-| Machine | Read | Write |
-|---|---|---|
-| Two Snapdragon X mini PCs (32 GB each) over USB4, CPU + NPU + GPU | 406 | 54 |
-| One of them, CPU + NPU + GPU | 283 | 55.7 |
-| Desktop, i5-12600K, CPU only | 182 | 41 |
-| The same desktop, llama.cpp b12360 at its best thread count | 107 | 21 |
+ISTA's GSQ-RCO IQ3_XXS file of Qwen4-35B-A3B, a 128-token reply, in tokens a second as the server times them. Write is
+for a 4k-token prompt.
 
-The top row is two machines working together. On one machine, expect the second row, a little lower if its clocks drop
-under a long load (thermals: we haven't seen that on the IdeaCentre mini PCs, but it can happen on a laptop).
+| Machine | Read, 4k prompt | Read, 16k prompt | Write |
+|---|---|---|---|
+| Two Snapdragon X mini PCs (32 GB each) over USB4, CPU + NPU | 397 | 423 | 40 |
+| The same, drafts off | 405 | 428 | 23.2 |
+| The same two, two conversations at once (512-token code replies), fast mode | | | 63 between them (67 adding each one's speed) |
+| One of them, CPU + NPU | 250 | 249 | 28 |
+| The same, drafts off | 263 | 255 | 22.3 |
+| One of them, CPU only | 98.1 | 91.0 | 32.5 |
+| The same box, llama.cpp (CPU, 8 threads) | 48.9 | 44.5 | 19.0 |
+| Workstation, Core i9-13900K, CPU only | 117 | 108 | 29.5 |
+| The same workstation, llama.cpp (CPU, 16 threads) | 97.4 | 85.8 | 19.2 |
 
-**New: Qwen4-35B-A3B (Q4_K_M), a 4k-token prompt: 174 tokens a second reading and 22 writing on the same two boxes
-with their NPUs, 96 and 24 on one of them, and 121 and 20 on a Core i9-13900K. ISTA's smaller GSQ-RCO IQ3_XXS file
-of it, the same prompt: 150 and 25 on the two boxes (CPU only), 88 and 23.5 on one of them with its NPU, and 107 and
-19 on the 13900K.**
+The top rows are two machines working together. CPU rows are the default, bit-exact mode; NPU rows are not bit-exact
+(see [Exactness](#exactness)); fast mode is a switch on the app's Load screen. ToRc writes with drafts on by default:
+the drafts-off rows (`TORC_MTP=0`) show the trade, a little faster reading for slower writing. On one machine, expect
+the one-box rows, a little lower if its clocks drop under a long load (thermals: we haven't seen that on the
+IdeaCentre mini PCs, but it can happen on a laptop).
+
+Qwen3.6-35B-A3B Q4_0, a 4k-token prompt (measured with earlier releases): 406 reading and 54 writing on the two boxes
+with their NPUs and GPUs, 283 and 55.7 on one of them, and 182 and 41 on a desktop i5-12600K on its CPU, where
+llama.cpp b12360 reads 107 and writes 21.
 
 **Bigger than memory: Qwen3.8 Flash Next, a 107 GB file, on the same two boxes with 64 GB of RAM between them, the
-experts that don't fit read from the SSDs as they are needed. About 69 tokens a second reading a 16k-token prompt and
-16 writing.**
+experts that don't fit read from the SSDs as they are needed. Up to 131 tokens a second reading (a 4k-token prompt),
+129 at 16k, and 14 to 18 writing.**
 
 **Every model and machine measured so far, with llama.cpp beside it where it was run: [PERFORMANCE.md](PERFORMANCE.md).**
 
@@ -187,9 +201,10 @@ moves by a few tokens a second from one reply to the next, and more on long prom
   model before it is kept, so at the default settings drafts never change the output. A Qwen4 file drafts with the
   block it carries itself, on one machine and on two.
 - **Fast mode** (`TORC_CPU_FAST=1`, a switch on the app's Load screen, off by default): the changes that are faster
-  for a rounding-level cost. Today these are for Qwen4: attention and its indexer score in 8-bit integers, and on ARM
-  the mixers read their input at 8 bits. Against Qwen's own BF16 weights the 3-bit GSQ file measures 0.372 nats as it
-  is and 0.382 in fast mode. Off, ToRc is bit-exact.
+  for a rounding-level cost. Today these are for Qwen4 on ARM: attention and its indexer score in 8-bit integers and
+  the mixers read their input at 8 bits (on x86 only the indexer changes, which measured no faster there). Against
+  Qwen's own BF16 weights the 3-bit GSQ file measures 0.372 nats as it is and 0.382 in fast mode. Off, ToRc is
+  bit-exact.
 - **Skipping experts on disk** (`TORC_TAIL_SKIP`, off by default): skips the lowest-ranked experts that are not in RAM. Not
   exact: on 1,140 MMLU questions (20 a subject, thinking off, greedy) with Qwen3.8 Flash Next it scored 86.1%, the
   same as exact, and gave the same answer to 98% of them.
@@ -211,9 +226,16 @@ tiles, state rows interleaved). Every floating-point step per value (scales, fus
 sums, fp16 rounding) keeps a fixed order. That makes a prompt read in blocks give the same logits as token by
 token, and every change is checked by comparing whole logit dumps (`torc-run dump=`, then `cmp`).
 
-The NPU tier is not exact by design: the NPU works on unrounded f32 activations. It is checked by tolerance
-against the CPU path (`torc-run ref=`). Decode and MTP verification never use it, and with it off the output is
-byte-identical.
+The NPU tier is not exact by design: the NPU works on unrounded activations and its products run in FP16. It is
+checked by tolerance against the CPU path (`torc-run ref=`). With the NPU on, Qwen4 also scores its attention and
+indexer in int8 (on the prompt and on every written token) and holds its delta-net state scaled on prompt blocks of
+32 tokens or more, because a run with the NPU is not bit-exact anyway and they are worth more there. Against Qwen's
+own BF16 weights on a 4,096-token text the GSQ-RCO file measures a KL divergence of 0.372 on the CPU and 0.378 with
+the NPU on (one text, one file). With the NPU off the output is byte-identical.
+
+Fast mode (`TORC_CPU_FAST=1`, the switch on the app's Load screen) is not bit-exact either: Qwen4's indexer scores
+in int8 and, on ARM, so does its attention and its mixers read their input at 8 bits, 0.382 on the same test. It is
+off unless you turn it on.
 
 The GPU tier is not bit-exact either: its sums run in another order than the CPU's, so its attention agrees with
 the CPU's to rounding (about 1e-5 relative at 32k tokens). It only runs on prompt blocks, `TORC_GPU_CHECK=1`
@@ -289,8 +311,8 @@ picked up from a saved state can differ where the model's choice is a near tie.
 
 Several chats at once: `TORC_SLOTS=N` holds N chats on one loaded model, each with its own state, and they take turns.
 A new request goes to the slot that already holds its chat. On one machine two chats share its speed; with Qwen4 over
-two machines ([TWO-BOX.md](TWO-BOX.md)) two chats write about 1.8 times as fast as one. On the CPU every reply is the
-same text as that chat alone. `/slots` shows each slot.
+two machines ([TWO-BOX.md](TWO-BOX.md)) two chats write about one and a half times as fast as one. On the CPU every
+reply is the same text as that chat alone. `/slots` shows each slot.
 
 Gemma 4 and gpt-oss go through the same server and the same three APIs, with tool calls in each model's own format
 and chats saved by the same rules. Their whole state is the attention cache, so a saved chat can be picked up at any
@@ -318,13 +340,18 @@ now; with two, a chat that comes back is read again. It has no system-prompt mar
 - NPU and GPU together carrying the prompt with the CPU nearly free.
 - Running on the NPU and GPU alone (integrated or discrete), leaving the CPU to you, so the machine stays usable
   while the model works. This needs the experts on the GPU first.
+- Economy mode on Snapdragon: the model run on the NPU alone, for less heat and less power. In a first test with
+  Qwen4, sending the replies' products to the NPU (the CPU still doing the rest) wrote about 20 tokens a second
+  against the CPU's 35.
 - One copy of the NPU's hot experts instead of two (about 1 GB back on a 32 GB machine).
-- Intel and AMD NPUs. Current support includes Snapdragon X NPUs. Intel and AMD NPU support is planned when I have
-  access to suitable hardware or contributors can assist.
+- Intel and AMD NPUs. Today ToRc supports the Snapdragon X NPU. I have no Intel or AMD NPU machine to build on, so I'm
+  looking for contributors with that hardware to work with me on it: if you have one, please get in touch.
 - A fast attention option for long prompts, offered only once its agreement with the exact path is measured at longer
-  contexts and the quality is acceptable.
+  contexts and the quality is acceptable. Done for Qwen4 on ARM in 0.1.16: Fast mode scores its attention in 8-bit
+  integers, measured against Qwen's own BF16 weights (0.382 nats against 0.372 for the default). Other models to come.
 - ~~Several replies written at once.~~ Done in 0.1.13: `TORC_SLOTS=N` holds N chats on one loaded model, and over two
-  boxes two chats write about 43 tokens a second between them.
+  boxes two chats wrote about 43 tokens a second between them; in 0.1.16, 63 by the clock in fast mode
+  and 57 in the default mode.
 - File tools: the model writing files into the workspace folder, asking you before each write, built as ToolFunnel
   tools.
 - ~~Vision: models that read images, and pictures in the desktop app's chats.~~ Done: Qwen3.6-35B-A3B reads pictures
@@ -335,7 +362,7 @@ now; with two, a chat that comes back is read again. It has no system-prompt mar
 
 ToRc is dual-licensed under the MIT licence (LICENSE-MIT) or the Apache License 2.0 (LICENSE-APACHE), at your option.
 Copies keep the copyright line, and under Apache the NOTICE file with it. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) lists the code, data
-and ideas ToRc takes from other projects (ggml and llama.cpp, Strata, Cephes, papers), and [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) every
+and ideas ToRc takes from other projects (ggml and llama.cpp, Strata, Qwen4Snap35B, Cephes, papers), and [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) every
 crate a build compiles, with its licence text (all of them permissive: MIT, Apache-2.0, Zlib, ISC, BSD-2-Clause,
 Unicode-3.0). Models keep their own licences; this repository ships no weights.
 
@@ -346,6 +373,8 @@ With thanks to these projects and people:
 - [ggml](https://github.com/ggml-org/ggml) and [llama.cpp](https://github.com/ggml-org/llama.cpp): the GGUF file and the
   quantised formats ToRc reads, and the reference much of its maths is checked against.
 - [Strata](https://github.com/Niko1221/Strata): the idea of reading a prompt's experts ahead.
+- abliter8's [Qwen4Snap35B](https://github.com/abliter8-ai/Qwen4Snap35B), a fork of ik_llama.cpp for Qwen4 on the
+  Snapdragon X: the inspiration for how ToRc handles Qwen4's drafts, and for more of the model on the NPU.
 - The research behind the fast paths: [SageAttention](https://arxiv.org/abs/2410.02367) for integer attention scores;
   [Eliseev and Mazur](https://arxiv.org/abs/2312.17238), [MoE-Infinity](https://arxiv.org/abs/2401.14361) and
   [PowerInfer](https://arxiv.org/abs/2312.12456) for keeping the right experts in memory;

@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.1.16 (16 December 2026)
+
+**Qwen4 on the Snapdragon X: prompts read about three times faster with the NPU, replies drafted on one box and on
+two, and two boxes read over 400 tokens a second**
+
+- **Qwen4-35B-A3B reads much faster with the NPU on.** On one Snapdragon X box ISTA's GSQ-RCO IQ3_XXS file reads a 4k
+  prompt at 250 tok/s and a 16k prompt at 249 (0.1.14: 88 and 82). The NPU now takes far more of the model: dense
+  weights in types it used to refuse, the mixers' products as one graph, the routers, and each layer's busiest experts
+  by a memory budget. Prompts go through in blocks of 2,048 tokens, and with the NPU on, attention and its indexer
+  score in int8 and the delta-net state is held scaled on blocks of 32 tokens or more. Against Qwen's own BF16 weights
+  the GSQ file measures a KL divergence of 0.372 on the CPU and 0.378 with the NPU (one text, one file). Qwen4 Q4_K_M
+  reads 178 at 4k and 172 at 16k with the NPU, Unsloth's UD-IQ2_XXS 244 at both (0.1.15: 85).
+- **The CPU is faster too, with the same answers bit for bit.** The experts' gate and up matrices in the IQ types now
+  go through SMMLA as down already did (2.6 times faster on those), the delta-net kernel keeps its sums in registers
+  (1.85 times), and attention reads its picked rows as one list. The GSQ file on one box, on the CPU: 98 tok/s at 4k
+  (0.1.14: 80). Every file in the regression gives the same logits as 0.1.15.
+- **x86: the Qwen4 mixers run on VNNI** (AVX-VNNI or AVX512-VNNI), with the same bits. The GSQ file on a Core
+  i9-13900K: 117 tok/s reading a 4k prompt and 29.5 writing (0.1.15: 106 to 107 and 19).
+- **Fast mode** (a switch on the app's Load screen, `TORC_CPU_FAST=1`): the changes that are faster for a
+  rounding-level cost. On ARM, Qwen4's attention and indexer score in int8 and its mixers read their input at 8 bits;
+  on x86 only the indexer changes, and it measured no faster there. On one box the GSQ file reads 9 to 25% faster on
+  the CPU (110 against 98 at 4k), Q4_K_M 4 to 16% and UD-IQ2_XXS up to 13%, more on long prompts. The GSQ file
+  measures 0.382 against Qwen's weights in fast mode. Off unless you turn it on.
+- **Qwen4 drafts its replies with its own draft block**, the one in its own file, on one box and on two. In the
+  default mode the replies are the same text as without drafts. The draft block reads the prompt too, which costs a
+  little reading: the GSQ file on one box with the NPU reads 263 at 4k with drafts off and 250 with them on, and
+  writes 22 to 25 against 25 to 32. `TORC_MTP=0` turns drafts off.
+- **Two boxes:** the GSQ file over USB4 with the NPU reads a 4k prompt at 397 tok/s, 16k at 423 and 32k at 414, and
+  writes 40 at 4k (0.1.14, on the CPU: 150 and 24.6). On the CPU alone, bit-exact: 170 and 40. A prompt's checkpoint is
+  taken every 16,384 tokens instead of 4,096, since each one emptied the pipeline.
+- **Two conversations at once on two boxes** (`TORC_SLOTS=2`): a conversation's drafts are checked as one block
+  through both machines while the other conversation's half runs on the first. Two 512-token code replies at once
+  write 63 tok/s between them in fast mode and 57 in the default mode, timed from start to finish (67 and 61 adding
+  each conversation's own speed), where 0.1.15 writes 51 in the same test.
+- **Auto-tune is faster** (28 to 17 minutes on Qwen3.6 UD-IQ2_M, 20 to 11 on two boxes), tunes a second block size
+  for long prompts on two boxes, and measures the NPU with the busy experts the server will have.
+- **Qwen3.8 Flash Next reads faster on two boxes:** the 107 GB file reads a 4k prompt at 131 tok/s against 77 to 90 on
+  0.1.15, 16k at 129 against 79 and 32k at 117 against 73, and writes at the same 14 to 18. PERFORMANCE.md has new
+  rows for it on one box, a Core i9-13900K and a laptop.
+- A newer Qualcomm runtime is used when it is there. GUIDE.md walks through the NPU on Linux, step by step.
+- PERFORMANCE.md: each row says which ToRc version measured it, Qwen4 and Flash Next are at the top, and there are
+  rows with drafts off beside the default.
+- Thanks to abliter8, whose Qwen4Snap35B, a fork of ik_llama.cpp for Qwen4 on the Snapdragon X, inspired how ToRc
+  handles Qwen4's drafts and putting more of the model on the NPU.
+
 ## 0.1.15 (13 December 2026)
 
 **Two fixes: Unsloth's UD-IQ2_XXS Qwen4 runs, and the app finds a vision file the way a download leaves it**

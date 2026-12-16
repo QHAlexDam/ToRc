@@ -158,6 +158,15 @@ https://github.com/Niko1221/Strata
 - `model/src/layers/moe.rs` `predict_block`: reading a prompt block's likely experts ahead by the next layer's router votes
   follows Strata's idea. The code is ToRc's own.
 
+## Qwen4Snap35B (MIT)
+
+https://github.com/abliter8-ai/Qwen4Snap35B, abliter8's fork of ik_llama.cpp for Qwen4 on the Snapdragon X.
+
+- How ToRc drafts Qwen4's replies with the draft block in its own file was inspired by it.
+- `kernels/src/lib.rs`, `model/src/layers/rec.rs` (`TORC_REC_SIGMA`): the delta-net state held scaled across a block.
+- `model/src/tiers/npu.rs`: hot experts sent to the NPU by a memory budget, in their own types, and the dense products
+  it sends there. The code is ToRc's own.
+
 ## Research credits
 
 - `model/src/layers/moe.rs` `tail_skip` (fast mode, off by default): letting the experts already in RAM shape the routed

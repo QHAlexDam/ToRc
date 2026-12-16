@@ -576,6 +576,15 @@ impl OwnPool {
             eprintln!("torc pool: a run started from inside a run (the pool is one level)");
             std::process::abort();
         }
+        // tests: a run of the process's pool from a test that does not hold one_caller fails that test by name, every
+        // time, instead of aborting the whole harness only when another test's run happens to overlap it (a pool a
+        // test makes for itself has no other caller)
+        #[cfg(test)]
+        assert!(
+            !POOL.get().and_then(|p| p.own.as_ref()).is_some_and(|o| std::ptr::eq(o, self))
+                || HOLDS_ONE.with(|c| c.get()),
+            "the pool was used by a test that does not hold pool::one_caller()"
+        );
         let sh = self.sh;
         if sh.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             eprintln!(
@@ -723,9 +732,28 @@ fn worker(sh: &'static Shared, t: usize, n: usize, cpu: Option<i32>) {
 /// For tests: the pool takes one caller at a time (run aborts otherwise), and the test harness runs tests on parallel
 /// threads, so a test that uses the pool takes this first.
 #[cfg(test)]
-pub(crate) fn one_caller() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn one_caller() -> OneCaller {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    HOLDS_ONE.with(|c| c.set(true));
+    OneCaller(g)
+}
+
+/// one_caller's lock, which also marks this thread as holding it until it is dropped (OwnPool::run checks the mark).
+#[cfg(test)]
+pub(crate) struct OneCaller(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for OneCaller {
+    fn drop(&mut self) {
+        HOLDS_ONE.with(|c| c.set(false));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread holds one_caller.
+    static HOLDS_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A pointer the pool's tasks write through, each task to its own disjoint range.
@@ -859,6 +887,8 @@ mod tests {
         // on a thread of its own: the caller is the pool's thread 0, and set_pin changes its CPUs too
         let (start, pinned, freed) = std::thread::scope(|s| {
             s.spawn(|| {
+                // this thread runs the pool for the test, which holds one_caller
+                super::HOLDS_ONE.with(|c| c.set(true));
                 let p = super::init(2);
                 let o = p.own.as_ref().unwrap();
                 let each = || {
@@ -901,6 +931,8 @@ mod width_tests {
         let _g = super::one_caller();
         std::thread::scope(|s| {
             s.spawn(|| {
+                // this thread runs the pool for the test, which holds one_caller
+                super::HOLDS_ONE.with(|c| c.set(true));
                 let p = super::init(4);
                 let o = p.own.as_ref().unwrap();
                 let n = p.threads;

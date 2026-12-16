@@ -2092,6 +2092,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn bf16_mm_same_bits() {
+        let _one = crate::pool::one_caller();
         let mut s = 0x2323_2026_1205u64;
         let mut rnd = || {
             s ^= s << 13;

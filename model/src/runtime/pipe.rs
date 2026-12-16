@@ -140,10 +140,6 @@ pub fn worker_hw() -> Option<(u64, bool)> {
     *WORKER_HW.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// The send and receive buffers of a pipeline connection, in bytes (set with its keepalive options).
-#[cfg(any(windows, target_os = "linux"))]
-const SOCK_BUF: i32 = 4 << 20;
-
 /// TCP keepalive on a pipe connection: probes after 20 s of silence, every 5 s, giving up after 6. A long prompt over a
 /// USB4 link can lose the connection on one side only: the worker gets a reset while the main machine's socket stays
 /// ESTABLISHED, and its server would wait on it forever. With the probes, that side gets an error within about 50 s
@@ -156,8 +152,6 @@ fn keepalive(s: &TcpStream) {
     }
     const SOL_SOCKET: i32 = 0xffff;
     const SO_KEEPALIVE: i32 = 0x0008;
-    const SO_SNDBUF: i32 = 0x1001;
-    const SO_RCVBUF: i32 = 0x1002;
     const IPPROTO_TCP: i32 = 6;
     const TCP_KEEPIDLE: i32 = 3;
     const TCP_KEEPCNT: i32 = 16;
@@ -168,14 +162,10 @@ fn keepalive(s: &TcpStream) {
         (IPPROTO_TCP, TCP_KEEPIDLE, 20),
         (IPPROTO_TCP, TCP_KEEPINTVL, 5),
         (IPPROTO_TCP, TCP_KEEPCNT, 6),
-        // room for a whole reply: with several conversations a reply is read only when its conversation has the turn
-        // again, and on the default window the sender stalled part-way until then
-        (SOL_SOCKET, SO_SNDBUF, SOCK_BUF),
-        (SOL_SOCKET, SO_RCVBUF, SOCK_BUF),
     ] {
         // SAFETY: a live socket handle and an i32 option value
         if unsafe { setsockopt(h, level, name, &v, 4) } != 0 {
-            eprintln!("two boxes (pipeline): socket option {name} not set");
+            eprintln!("two boxes (pipeline): keepalive option {name} not set");
         }
     }
 }
@@ -189,8 +179,6 @@ fn keepalive(s: &TcpStream) {
     }
     const SOL_SOCKET: i32 = 1;
     const SO_KEEPALIVE: i32 = 9;
-    const SO_SNDBUF: i32 = 7;
-    const SO_RCVBUF: i32 = 8;
     const IPPROTO_TCP: i32 = 6;
     const TCP_KEEPIDLE: i32 = 4;
     const TCP_KEEPINTVL: i32 = 5;
@@ -201,14 +189,10 @@ fn keepalive(s: &TcpStream) {
         (IPPROTO_TCP, TCP_KEEPIDLE, 20),
         (IPPROTO_TCP, TCP_KEEPINTVL, 5),
         (IPPROTO_TCP, TCP_KEEPCNT, 6),
-        // room for a whole reply: with several conversations a reply is read only when its conversation has the turn
-        // again, and on the default window the sender stalled part-way until then
-        (SOL_SOCKET, SO_SNDBUF, SOCK_BUF),
-        (SOL_SOCKET, SO_RCVBUF, SOCK_BUF),
     ] {
         // SAFETY: a live socket and an i32 option value
         if unsafe { setsockopt(fd, level, name, &v, 4) } != 0 {
-            eprintln!("two boxes (pipeline): socket option {name} not set");
+            eprintln!("two boxes (pipeline): keepalive option {name} not set");
         }
     }
 }

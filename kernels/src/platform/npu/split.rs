@@ -711,7 +711,11 @@ impl Npu {
                         }
                         (f.ggml_backend_tensor_get)(o.t, stage.as_mut_ptr().cast(), 0, need * 4);
                         for v in 0..o.n {
-                            std::ptr::copy_nonoverlapping(stage.as_ptr().add(v * o.rows), o.y.add(v * o.stride), o.rows);
+                            std::ptr::copy_nonoverlapping(
+                                stage.as_ptr().add(v * o.rows),
+                                o.y.add(v * o.stride),
+                                o.rows,
+                            );
                         }
                     }
                 }
@@ -818,7 +822,7 @@ impl Npu {
                     return None;
                 }
             }
-            let at =|t: T| if t.is_null() { std::ptr::null_mut() } else { gd(t) as *mut f32 };
+            let at = |t: T| if t.is_null() { std::ptr::null_mut() } else { gd(t) as *mut f32 };
             let io = MixIo { x: at(xt), g: at(g), inj: at(ij) };
             if io.x.is_null() || io.g.is_null() || (inj >= 0 && io.inj.is_null()) {
                 (f.ggml_free)(c);

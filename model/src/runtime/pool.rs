@@ -450,15 +450,15 @@ pub fn par_for_dynamic(n: usize, f: &(dyn Fn(usize) + Sync)) {
     });
 }
 
-/// Whether an item of a par_for may wait (spin) for items with lower indices. On ToRc's own pool, every thread of a run
-/// takes its items in increasing order and all of them run at once, so an item being waited on is held by a thread
-/// still working through lower items, never by one that is waiting. Not under rayon, whose work stealing can queue the
-/// item behind the waiter. TORC_FLOW=0 says never (a fork-join per stage instead).
 /// Whether this thread is inside one of the pool's jobs (where a par_for of its own would abort).
 pub fn in_job() -> bool {
     IN_JOB.with(|c| c.get())
 }
 
+/// Whether an item of a par_for may wait (spin) for items with lower indices. On ToRc's own pool, every thread of a run
+/// takes its items in increasing order and all of them run at once, so an item being waited on is held by a thread
+/// still working through lower items, never by one that is waiting. Not under rayon, whose work stealing can queue the
+/// item behind the waiter. TORC_FLOW=0 says never (a fork-join per stage instead).
 pub fn waits_ok() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_FLOW", "0"));
     *ON && !get().rayon

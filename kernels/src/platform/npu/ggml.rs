@@ -402,8 +402,10 @@ impl Ggml {
 
 impl Drop for Ggml {
     fn drop(&mut self) {
-        // SAFETY: the session this struct opened; the DLLs stay loaded, since their threads may outlive it
-        unsafe { (self.f.ggml_backend_free)(self.be) };
+        // SAFETY: the session this struct opened; the DLLs stay loaded, since their threads may outlive it. Guarded
+        // like every call that can reach the driver (see guarded)
+        let (free, be) = (self.f.ggml_backend_free, self.be);
+        let _ = guarded(|| unsafe { free(be) });
     }
 }
 

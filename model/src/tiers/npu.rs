@@ -490,6 +490,11 @@ mod imp {
             }
             eprintln!("npu: weights warmed in {:.2} s", t.elapsed().as_secs_f64());
         }
+        // a warm-up graph that threw (the driver would not map a weight buffer: the NPU can only map so much at once)
+        // leaves the session unusable; say so, so that load tries again with fewer hot experts
+        if let Some(e) = npu.broken() {
+            return Err(format!("the NPU could not take it all ({e})"));
+        }
         Ok(Tier { npu, ids, min_tokens, hot })
     }
 
@@ -552,18 +557,31 @@ mod imp {
         HOT_ASKED.store(if dense { k } else { asked }, std::sync::atomic::Ordering::Relaxed);
         // TORC_NPU_HOT_MB: the hot experts by a budget of NPU memory across all layers instead of k a layer (choose)
         let mb = if dense || k == 0 { 0 } else { crate::switches::num::<usize>("TORC_NPU_HOT_MB").unwrap_or(0) };
-        let pick = choose(w, n_layer, groups, k, &profile, mb);
+        let mut pick = choose(w, n_layer, groups, k, &profile, mb);
         if mb > 0 {
             let n: usize = pick.iter().map(|p| p.len()).sum();
             let most = pick.iter().map(|p| p.len()).max().unwrap_or(0);
             eprintln!("npu: TORC_NPU_HOT_MB={mb}: {n} hot experts, up to {most} in a layer");
         }
-        let t = match build(w, n_layer, groups, &pick) {
-            Err(e) if pick.iter().any(|p| !p.is_empty()) && !e.is_empty() => {
-                eprintln!("npu: with the hot experts: {e}; trying the dense products alone");
-                build(w, n_layer, groups, &[])
+        // when the NPU cannot take the hot experts (a buffer it will not map: on Linux's fastrpc, without 64-bit DMA,
+        // a session maps far less than on Windows), try again with the most used half of each layer's, then with the
+        // dense products alone. pick is most used first (choose)
+        let t = loop {
+            match build(w, n_layer, groups, &pick) {
+                Err(e) if pick.iter().any(|p| !p.is_empty()) && !e.is_empty() => {
+                    let before: usize = pick.iter().map(|p| p.len()).sum();
+                    for p in &mut pick {
+                        p.truncate(p.len() / 2);
+                    }
+                    let n: usize = pick.iter().map(|p| p.len()).sum();
+                    if n == 0 {
+                        eprintln!("npu: with {before} hot experts: {e}; trying the dense products alone");
+                    } else {
+                        eprintln!("npu: with {before} hot experts: {e}; trying {n}");
+                    }
+                }
+                r => break r,
             }
-            r => r,
         };
         match t {
             Ok(t) => {

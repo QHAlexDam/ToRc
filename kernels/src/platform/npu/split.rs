@@ -119,8 +119,17 @@ pub struct Npu {
     /// the helper that flushes a started graph to the DSP and waits for it, so the caller's thread is free in the
     /// meantime
     go: Option<mpsc::Sender<()>>,
-    done: mpsc::Receiver<()>,
+    /// the helper's answer for each graph: Err with ggml's message when the wait threw (a buffer the driver would
+    /// not map, say)
+    done: mpsc::Receiver<Result<(), String>>,
     helper: Option<std::thread::JoinHandle<()>>,
+    /// set once a call into ggml has thrown: the session is not trusted after that, so begin and mix_open refuse
+    /// and the engine does the work on the CPU (Linux, where the guard catches the exception; see ggml::guarded)
+    broken: Option<String>,
+    /// bytes of weights uploaded, and (a test of the fallback on a machine whose driver maps it all) a size past
+    /// which a graph is treated as a refused map: TORC_NPU_TEST_MAP_MB
+    uploaded: usize,
+    test_map: Option<usize>,
     wait_s: f64,
     graphs: u64,
     /// seconds spent copying inputs in (begin) and outputs out (finish), and building graphs (TORC_NPU_VERBOSE prints)
@@ -163,7 +172,7 @@ impl Npu {
             return Err("NPU setup failed".into());
         }
         let (go, go_rx) = mpsc::channel::<()>();
-        let (done_tx, done) = mpsc::channel::<()>();
+        let (done_tx, done) = mpsc::channel::<Result<(), String>>();
         let s = Syncer(g.be, g.f.ggml_backend_synchronize);
         let helper = std::thread::Builder::new()
             .name("torc-npu".into())
@@ -178,9 +187,11 @@ impl Npu {
                     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
                 }
                 while go_rx.recv().is_ok() {
-                    // SAFETY: a graph was started on this backend, and nothing else touches it until it is done
-                    unsafe { (s.1)(s.0) };
-                    if done_tx.send(()).is_err() {
+                    // SAFETY: a graph was started on this backend, and nothing else touches it until it is done.
+                    // Guarded: the driver maps a weight buffer the first time a graph uses it, and a refused map
+                    // throws here, on this thread
+                    let r = ggml::guarded(|| unsafe { (s.1)(s.0) });
+                    if done_tx.send(r).is_err() {
                         break;
                     }
                 }
@@ -204,6 +215,9 @@ impl Npu {
             go: Some(go),
             done,
             helper: Some(helper),
+            broken: None,
+            uploaded: 0,
+            test_map: crate::switches::num::<usize>("TORC_NPU_TEST_MAP_MB").map(|mb| mb << 20),
             wait_s: 0.0,
             graphs: 0,
             copy_in_s: 0.0,
@@ -411,6 +425,7 @@ impl Npu {
                 bytes += nb;
             }
         }
+        self.uploaded = bytes;
         Ok((bytes, t0.elapsed().as_secs_f64()))
     }
 
@@ -476,7 +491,7 @@ impl Npu {
     /// The inputs may be freed after this returns, but every output pointer must stay valid, and untouched by anything
     /// else, until finish returns.
     pub unsafe fn begin(&mut self, g: &[NpuGroup]) -> bool {
-        if self.busy || g.is_empty() {
+        if self.busy || g.is_empty() || self.broken.is_some() {
             return false;
         }
         let ffn_nodes = if self.situ.is_some() { 14 } else { 4 };
@@ -544,9 +559,18 @@ impl Npu {
                     self.out.push(Out { t: y, y: x.ffn_y, rows: d.rows, n: x.n, stride: d.rows });
                 }
             }
-            if !(f.ggml_gallocr_alloc_graph)(self.galloc, gf) {
-                (f.ggml_free)(c);
-                return false;
+            let galloc = self.galloc;
+            match ggml::guarded(|| (f.ggml_gallocr_alloc_graph)(galloc, gf)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    (f.ggml_free)(c);
+                    return false;
+                }
+                Err(e) => {
+                    (f.ggml_free)(c);
+                    self.fail(e);
+                    return false;
+                }
             }
             let tc = Instant::now();
             self.build_s += (tc - tb).as_secs_f64();
@@ -571,16 +595,31 @@ impl Npu {
                     });
                 }
                 _ => {
-                    for &(t, src, len) in &jobs {
-                        (f.ggml_backend_tensor_set)(t as T, src as *const std::ffi::c_void, 0, len);
+                    let set = ggml::guarded(|| {
+                        for &(t, src, len) in &jobs {
+                            (f.ggml_backend_tensor_set)(t as T, src as *const std::ffi::c_void, 0, len);
+                        }
+                    });
+                    if let Err(e) = set {
+                        (f.ggml_free)(c);
+                        self.fail(e);
+                        return false;
                     }
                 }
             }
             self.copy_in_s += tc.elapsed().as_secs_f64();
-            if (f.ggml_backend_graph_compute_async)(self.g.be, gf) != 0 {
-                (f.ggml_backend_synchronize)(self.g.be);
-                (f.ggml_free)(c);
-                return false;
+            // guarded: a weight buffer is mapped to the DSP when a graph first uses it, and a refused map throws
+            let be = self.g.be;
+            match ggml::guarded(|| (f.ggml_backend_graph_compute_async)(be, gf)) {
+                Ok(0) => {}
+                r => {
+                    let _ = ggml::guarded(|| (f.ggml_backend_synchronize)(be));
+                    (f.ggml_free)(c);
+                    if let Err(e) = r {
+                        self.fail(e);
+                    }
+                    return false;
+                }
             }
         }
         self.gctx = c;
@@ -602,10 +641,31 @@ impl Npu {
             return false;
         }
         let t0 = Instant::now();
-        let synced = self.done.recv().is_ok();
+        let over = self.test_map.is_some_and(|cap| self.uploaded > cap);
+        let synced = match self.done.recv() {
+            Ok(Ok(())) if over => {
+                self.fail("buffer mapping refused (the TORC_NPU_TEST_MAP_MB test)".into());
+                false
+            }
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                self.fail(e);
+                false
+            }
+            Err(_) => false,
+        };
         self.wait_s += t0.elapsed().as_secs_f64();
+        if !synced {
+            // nothing to read: the graph did not run (its outputs are not written; the caller does the work itself)
+            // SAFETY: the graph's context, no longer in flight
+            unsafe { (self.g.f.ggml_free)(self.gctx) };
+            self.gctx = std::ptr::null_mut();
+            self.busy = false;
+            return false;
+        }
         let tc = Instant::now();
         let f = &self.g.f;
+        let mut got = Ok(());
         let total: usize = self.out.iter().map(|o| o.rows * o.n * 4).sum();
         if let (Some(par), Some(gd)) = (self.par.filter(|_| total >= PAR_MIN), self.g.get_data) {
             // pieces of whole token rows, read straight from the outputs' host addresses (see begin) into y
@@ -635,35 +695,51 @@ impl Npu {
                 }
             });
         } else {
-            for o in &self.out {
-                // SAFETY: the outputs are the graph's, and computed (the helper synchronised); y holds n rows at
-                // stride (by begin's contract)
-                unsafe {
-                    if o.stride == o.rows {
-                        (f.ggml_backend_tensor_get)(o.t, o.y.cast(), 0, o.rows * o.n * 4);
-                        continue;
-                    }
-                    let need = o.rows * o.n;
-                    if self.stage.len() < need {
-                        self.stage.resize(need, 0.0);
-                    }
-                    (f.ggml_backend_tensor_get)(o.t, self.stage.as_mut_ptr().cast(), 0, need * 4);
-                    for v in 0..o.n {
-                        std::ptr::copy_nonoverlapping(
-                            self.stage.as_ptr().add(v * o.rows),
-                            o.y.add(v * o.stride),
-                            o.rows,
-                        );
+            let (out, stage) = (&self.out, &mut self.stage);
+            got = ggml::guarded(|| {
+                for o in out {
+                    // SAFETY: the outputs are the graph's, and computed (the helper synchronised); y holds n rows at
+                    // stride (by begin's contract)
+                    unsafe {
+                        if o.stride == o.rows {
+                            (f.ggml_backend_tensor_get)(o.t, o.y.cast(), 0, o.rows * o.n * 4);
+                            continue;
+                        }
+                        let need = o.rows * o.n;
+                        if stage.len() < need {
+                            stage.resize(need, 0.0);
+                        }
+                        (f.ggml_backend_tensor_get)(o.t, stage.as_mut_ptr().cast(), 0, need * 4);
+                        for v in 0..o.n {
+                            std::ptr::copy_nonoverlapping(stage.as_ptr().add(v * o.rows), o.y.add(v * o.stride), o.rows);
+                        }
                     }
                 }
-            }
+            });
         }
         self.copy_out_s += tc.elapsed().as_secs_f64();
         // SAFETY: the graph's context, no longer in flight
         unsafe { (f.ggml_free)(self.gctx) };
         self.gctx = std::ptr::null_mut();
         self.busy = false;
-        synced
+        if let Err(e) = got {
+            self.fail(e);
+            return false;
+        }
+        true
+    }
+
+    /// Marks the session as not to be used again: a call into ggml threw (msg is its message). Said once.
+    fn fail(&mut self, msg: String) {
+        if self.broken.is_none() {
+            eprintln!("npu: stopped using the NPU, the CPU does its work from here: {msg}");
+            self.broken = Some(msg);
+        }
+    }
+
+    /// Why the NPU is no longer used, once a call into ggml has thrown (see fail).
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
     }
 
     /// A hyper-connection mixer as one graph, with its input and outputs used in place (no copy in or out):
@@ -678,7 +754,7 @@ impl Npu {
     /// The returned pointers are only valid until mix_close, and x must be written before mix_compute.
     pub unsafe fn mix_open(&mut self, down: i32, up: i32, inj: i32, cols: usize, n: usize, inv: f32) -> Option<MixIo> {
         let gd = self.g.get_data?;
-        if self.busy || !self.ok(down) || !self.ok(up) || (inj >= 0 && !self.ok(inj)) {
+        if self.busy || self.broken.is_some() || !self.ok(down) || !self.ok(up) || (inj >= 0 && !self.ok(inj)) {
             return None;
         }
         let f = &self.g.f;
@@ -729,11 +805,20 @@ impl Npu {
             } else {
                 std::ptr::null_mut()
             };
-            if !(f.ggml_gallocr_alloc_graph)(self.galloc, gf) {
-                (f.ggml_free)(c);
-                return None;
+            let galloc = self.galloc;
+            match ggml::guarded(|| (f.ggml_gallocr_alloc_graph)(galloc, gf)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    (f.ggml_free)(c);
+                    return None;
+                }
+                Err(e) => {
+                    (f.ggml_free)(c);
+                    self.fail(e);
+                    return None;
+                }
             }
-            let at = |t: T| if t.is_null() { std::ptr::null_mut() } else { gd(t) as *mut f32 };
+            let at =|t: T| if t.is_null() { std::ptr::null_mut() } else { gd(t) as *mut f32 };
             let io = MixIo { x: at(xt), g: at(g), inj: at(ij) };
             if io.x.is_null() || io.g.is_null() || (inj >= 0 && io.inj.is_null()) {
                 (f.ggml_free)(c);
@@ -754,16 +839,30 @@ impl Npu {
         if !self.busy || self.mix_gf.is_null() {
             return false;
         }
-        let f = &self.g.f;
-        // SAFETY: the graph of mix_open, allocated, its input written by the caller
-        if unsafe { (f.ggml_backend_graph_compute_async)(self.g.be, self.mix_gf) } != 0 {
-            // SAFETY: the same backend
-            unsafe { (f.ggml_backend_synchronize)(self.g.be) };
-            return false;
+        let (f, be, gf) = (&self.g.f, self.g.be, self.mix_gf);
+        // SAFETY: the graph of mix_open, allocated, its input written by the caller (guarded as in begin)
+        match ggml::guarded(|| unsafe { (f.ggml_backend_graph_compute_async)(be, gf) }) {
+            Ok(0) => {}
+            r => {
+                // SAFETY: the same backend
+                let _ = ggml::guarded(|| unsafe { (f.ggml_backend_synchronize)(be) });
+                if let Err(e) = r {
+                    self.fail(e);
+                }
+                return false;
+            }
         }
         self.graphs += 1;
         let t0 = Instant::now();
-        let ok = self.go.as_ref().is_some_and(|go| go.send(()).is_ok()) && self.done.recv().is_ok();
+        let sent = self.go.as_ref().is_some_and(|go| go.send(()).is_ok());
+        let ok = match sent.then(|| self.done.recv()) {
+            Some(Ok(Ok(()))) => true,
+            Some(Ok(Err(e))) => {
+                self.fail(e);
+                false
+            }
+            _ => false,
+        };
         self.wait_s += t0.elapsed().as_secs_f64();
         ok
     }
@@ -830,8 +929,9 @@ impl Drop for Npu {
             let _ = h.join();
         }
         let f = &self.g.f;
-        // SAFETY: what this object made, freed once; the session itself goes with self.g
-        unsafe {
+        // SAFETY: what this object made, freed once; the session itself goes with self.g. Guarded: after a refused
+        // map the driver may throw again while buffers are let go, and that must not end the process either
+        let _ = ggml::guarded(|| unsafe {
             (f.ggml_gallocr_free)(self.galloc);
             for &b in &self.wbuf {
                 (f.ggml_backend_buffer_free)(b);
@@ -839,6 +939,6 @@ impl Drop for Npu {
             for &c in &self.wctx {
                 (f.ggml_free)(c);
             }
-        }
+        });
     }
 }

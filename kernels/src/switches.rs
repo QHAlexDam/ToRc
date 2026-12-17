@@ -46,6 +46,29 @@ pub fn num<T: FromStr>(name: &str) -> Option<T> {
     all().read().unwrap().get(name).and_then(|v| v.parse().ok())
 }
 
+/// num, saying so on stderr (once a switch) when the switch is set but does not read as a number. Such a value counts
+/// as not set either way; without the line, TORC_CACHE_MB=32GB would quietly give the default cache.
+pub fn num_or_say<T: FromStr>(name: &str) -> Option<T> {
+    let v = get(name)?;
+    let n = v.parse().ok();
+    if n.is_none() && said_once(name) {
+        let shown = if secret(name) { "(set)" } else { v.as_str() };
+        eprintln!("{name}={shown} is not a number: ignored, as if it were not set");
+    }
+    n
+}
+
+/// True the first time it is asked about `name`, false every time after.
+fn said_once(name: &str) -> bool {
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.iter().any(|s| s == name) {
+        return false;
+    }
+    said.push(name.to_string());
+    true
+}
+
 /// Whether a switch holds a secret (TORC_API_KEY, and any switch with KEY, SECRET or PASSWORD as a word of its name):
 /// its value never goes into a log, since logs get pasted into bug reports.
 fn secret(name: &str) -> bool {
@@ -88,8 +111,12 @@ mod tests {
         );
         assert_eq!(get("TORC_TEST_SWITCH").as_deref(), Some("1"));
         assert_eq!(num::<usize>("TORC_TEST_SWITCH"), Some(1));
+        assert_eq!(num_or_say::<usize>("TORC_TEST_SWITCH"), Some(1));
         set("TORC_TEST_SWITCH", "fast");
         assert_eq!(num::<usize>("TORC_TEST_SWITCH"), None);
+        // a word where a number belongs: the same answer as num, and the line is said once only
+        assert_eq!(num_or_say::<usize>("TORC_TEST_SWITCH"), None);
+        assert!(!said_once("TORC_TEST_SWITCH"), "num_or_say said it already");
         assert!(!on("TORC_TEST_SWITCH"));
         assert!(listed().split(' ').any(|s| s == "TORC_TEST_SWITCH=fast"), "{}", listed());
         set("TORC_TEST_API_KEY", "hunter2");

@@ -392,7 +392,7 @@ impl Weights {
         // memory would turn a model that fits into a streamed one
         // A TORC_CACHE_MB above 0 asks for the expert cache, so the experts are streamed through it even when the file
         // would fit: mapping the whole file as well would hold the model twice.
-        let streamed = cache && crate::switches::num::<u64>("TORC_CACHE_MB").is_some_and(|mb| mb > 0);
+        let streamed = cache && crate::switches::num_or_say::<u64>("TORC_CACHE_MB").is_some_and(|mb| mb > 0);
         let fits = !streamed && total_phys().is_some_and(|a| map.len() as u64 <= a / 10 * 8);
         // TORC_KLAY_LARGE=1: the laid-out copies' large pages are reserved now, before the warm-up breaks up free
         // memory (repack::klay_reserve)
@@ -438,7 +438,7 @@ impl Weights {
         // whole-NPU tier (TORC_NPU=pure), which reads every expert once to upload it and would otherwise keep a copy
         let will_cache = cache
             && file.expert_region.bytes > 0
-            && match crate::switches::num::<u64>("TORC_CACHE_MB") {
+            && match crate::switches::num_or_say::<u64>("TORC_CACHE_MB") {
                 Some(mb) => mb > 0,
                 None => !fits,
             };
@@ -542,7 +542,7 @@ impl Weights {
         }
         // the expert cache: TORC_CACHE_MB, or by default, when the file does not fit, the free memory less the
         // resident weights and a margin
-        let budget = match crate::switches::num::<u64>("TORC_CACHE_MB") {
+        let budget = match crate::switches::num_or_say::<u64>("TORC_CACHE_MB") {
             _ if !cache => 0,
             // never more than the experts take: a bigger cache holds nothing more, and on large pages it would lock
             // memory away from the system for nothing (issue #15: 98304 MB for 68 GB of experts starved a 112 GB box)

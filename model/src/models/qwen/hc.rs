@@ -572,36 +572,39 @@ fn q_mm_on(
         });
         xi
     });
-    // x86-64 with AVX2: every input's planes widened to 16 bits once (kernels::mix::x86::widen), for x86::rows, which
-    // loads and widens each row's block once for all of a task's vectors. A lone token (a written one) keeps one dot a
-    // row, where there is nothing to share. TORC_MIX_X86_ROWS=0 keeps one dot a (row, vector) for a block too
+    // x86-64 with AVX2: a block's products by the rows kernels, which load each row's block once for all of a task's
+    // vectors. A lone token (a written one) keeps one dot a row, where there is nothing to share. TORC_MIX_X86_ROWS=0
+    // keeps one dot a (row, vector) for a block too. With VNNI (kernels::x86mm::vnni; TORC_VNNI=0 turns it off) the
+    // products are VPDPBUSD on the planes as they are (kernels::mix::x86::rows_vnni, the same bits), which wants each
+    // input block's lane sums; without it, x86::rows, which wants every input's planes widened to 16 bits once
+    // (kernels::mix::x86::widen). Only the form that runs gets its inputs made
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-    let xw = {
+    let (rows_on, vn) = {
         static ON: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| !crate::switches::is("TORC_MIX_X86_ROWS", "0"));
-        (*ON && n > 1).then(|| {
-            use kernels::mix::x86::WIDE;
-            let mut xw = crate::scratch::buf::<i16>("hc.mixwide", n * nb * WIDE);
-            let wp = SyncPtr::new(&mut xw[..]);
-            let one = |j: usize| {
-                // SAFETY: item j owns vector j's widened blocks
-                let o = unsafe { wp.slice(j * nb * WIDE, nb * WIDE) };
-                kernels::mix::x86::widen(&x[j * nb..(j + 1) * nb], o);
-            };
-            if n < 2 {
-                (0..n).for_each(one);
-            } else {
-                crate::pool::par_for(n, &one);
-            }
-            xw
-        })
+        let on = *ON && n > 1;
+        (on, if on { kernels::x86mm::vnni() } else { 0 })
     };
-    // with VNNI (kernels::x86mm::vnni; TORC_VNNI=0 turns it off): the same products by VPDPBUSD on the planes as they
-    // are (kernels::mix::x86::rows_vnni, the same bits), which wants each input block's lane sums
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-    let (vn, xs) = {
+    let xw = (rows_on && vn == 0).then(|| {
+        use kernels::mix::x86::WIDE;
+        let mut xw = crate::scratch::buf::<i16>("hc.mixwide", n * nb * WIDE);
+        let wp = SyncPtr::new(&mut xw[..]);
+        let one = |j: usize| {
+            // SAFETY: item j owns vector j's widened blocks
+            let o = unsafe { wp.slice(j * nb * WIDE, nb * WIDE) };
+            kernels::mix::x86::widen(&x[j * nb..(j + 1) * nb], o);
+        };
+        if n < 2 {
+            (0..n).for_each(one);
+        } else {
+            crate::pool::par_for(n, &one);
+        }
+        xw
+    });
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    let xs = {
         use kernels::mix::x86::SUMS;
-        let vn = if xw.is_some() { kernels::x86mm::vnni() } else { 0 };
         let mut xs = crate::scratch::buf::<i32>("hc.mixsums", if vn > 0 { n * nb * SUMS } else { 0 });
         if vn > 0 {
             let sp = SyncPtr::new(&mut xs[..]);
@@ -611,7 +614,7 @@ fn q_mm_on(
                 kernels::mix::x86::lane_sums(&x[j * nb..(j + 1) * nb], o);
             });
         }
-        (vn, xs)
+        xs
     };
     let yp = SyncPtr::new(y);
     let nrc = rows.div_ceil(chunk);

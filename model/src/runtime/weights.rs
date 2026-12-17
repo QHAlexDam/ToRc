@@ -361,6 +361,75 @@ struct Warm {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// The IQ3_S and IQ3_XXS nibble copies (repack::iq3_nibbles), when TORC_KLAY_IQ3 is unset: made only if what this
+/// machine touches, with the copies in place of those matrices, still fits the way the mapping is judged to (80% of
+/// the installed memory). A pipeline machine (pipe::own_layers) counts its own layers: their IQ3 matrices, and their
+/// share of the file plus 1 GB for the embeddings and the head, as the expert cache's budget does. The same file gives
+/// the same answer at any point of the load.
+#[cfg(target_arch = "aarch64")]
+struct Iq3Room {
+    /// the bytes of IQ3_S and IQ3_XXS matrices that would be copied (IQ3_XXS only under TORC_KLAY_IQ3=1)
+    s3: u64,
+    x3: u64,
+    /// the file has IQ3_XXS experts, left as they are (TORC_KLAY_IQ3 is not 1)
+    x3_off: bool,
+    /// how many more bytes the copies take than the matrices they stand in for
+    extra: u64,
+    room: bool,
+    own: Option<(usize, usize)>,
+}
+
+#[cfg(target_arch = "aarch64")]
+fn iq3_room(file: &File) -> Iq3Room {
+    let nl = file.blocks.iter().map(|b| b.layer + 1).max().unwrap_or(1).max(1) as usize;
+    let own = crate::pipe::own_layers(nl).filter(|&(a, b)| b > a && b - a < nl);
+    let mine = |layer: u32| own.is_none_or(|(a, b)| (a..b).contains(&(layer as usize)));
+    let touched = match own {
+        None => file.header.file_bytes,
+        Some((a, b)) => {
+            let k = (b - a) as u64;
+            (file.resident.bytes + file.expert_region.bytes) * k / nl as u64 + (1 << 30)
+        }
+    };
+    // the bytes of this machine's expert matrices of type ty (bb bytes a block)
+    let of = |ty: u32, bb: usize| -> u64 {
+        file.experts
+            .iter()
+            .filter(|x| mine(x.layer))
+            .map(|x| {
+                let one: u64 = x
+                    .pack
+                    .pieces()
+                    .into_iter()
+                    .filter(|m| m.ty == ty && m.rows % 4 == 0)
+                    .map(|m| m.rows as u64 * (m.cols as u64 / kernels::QK as u64) * bb as u64)
+                    .sum();
+                one * x.n_expert as u64
+            })
+            .sum()
+    };
+    // and the layers' own matrices of type ty, which get the same copies (klay_dense_mats: every layer's, on a
+    // pipeline machine too, unless TORC_KLAY_DENSE=0)
+    let dense_on = !crate::switches::is("TORC_KLAY_DENSE", "0");
+    let dense = |ty: u32| -> u64 {
+        file.tensors
+            .iter()
+            .filter(|t| dense_on && t.ty == ty && t.name.starts_with("blk."))
+            .filter(|t| t.dims[1..t.n_dims as usize].iter().product::<u64>() % 4 == 0)
+            .map(|t| t.bytes)
+            .sum()
+    };
+    let (s3, x3) = (of(21, kernels::IQ3_S_BLOCK) + dense(21), of(18, kernels::IQ3_XXS_BLOCK) + dense(18));
+    // IQ3_XXS copies only when asked for (repack::iq3xxs_nibbles), so the room is judged on what will be made
+    let x3_off = x3 > 0 && !crate::repack::iq3xxs_nibbles();
+    let x3 = if x3_off { 0 } else { x3 };
+    let lb = kernels::neon::IQ3S_LAY_BLOCK as u64;
+    let grow = |bytes: u64, sb: usize| bytes * (lb - sb as u64) / sb as u64;
+    let extra = grow(s3, kernels::IQ3_S_BLOCK) + grow(x3, kernels::IQ3_XXS_BLOCK);
+    let room = total_phys().is_some_and(|t| touched + extra <= t / 10 * 8);
+    Iq3Room { s3, x3, x3_off, extra, room, own }
+}
+
 impl Weights {
     /// The path the file was loaded from.
     pub fn path(&self) -> &str {
@@ -403,6 +472,12 @@ impl Weights {
             && cache
             && !crate::switches::given("TORC_CACHE_MB")
         {
+            // the IQ3 room rule first (iq3_room), so each layer's bytes count the nibble copies klay_group will make: a
+            // reserved block is taken only by a batch of exactly its size
+            let r = iq3_room(&file);
+            if r.s3 + r.x3 > 0 {
+                crate::repack::set_iq3_room(r.room);
+            }
             // each layer's bytes, as klay_group will ask for them
             let needs: Vec<usize> = file
                 .experts
@@ -659,65 +734,15 @@ impl Weights {
         if crate::repack::klay_on() && w.cache.is_none() {
             w.klay = (0..w.file.experts.len()).map(|_| std::sync::OnceLock::new()).collect();
             eprintln!("klay: on, each layer's experts laid out at its first use");
-            // IQ3_S and IQ3_XXS as nibbles (repack::iq3_nibbles): when TORC_KLAY_IQ3 is unset, only if what this
-            // machine touches, with the copies in place of those matrices, still fits the way the mapping is judged to
-            // (80% of the installed memory). A pipeline machine (pipe::own_layers) counts its own layers: their IQ3
-            // matrices, and their share of the file plus 1 GB for the embeddings and the head, as the expert cache's
-            // budget does
+            // IQ3_S and IQ3_XXS as nibbles: the room rule (iq3_room), decided here or already at the large-page
+            // reservation, with the same answer
             #[cfg(target_arch = "aarch64")]
             {
-                let nl = w.file.blocks.iter().map(|b| b.layer + 1).max().unwrap_or(1).max(1) as usize;
-                let own = crate::pipe::own_layers(nl).filter(|&(a, b)| b > a && b - a < nl);
-                let mine = |layer: u32| own.is_none_or(|(a, b)| (a..b).contains(&(layer as usize)));
-                let touched = match own {
-                    None => w.file.header.file_bytes,
-                    Some((a, b)) => {
-                        let k = (b - a) as u64;
-                        (w.file.resident.bytes + w.file.expert_region.bytes) * k / nl as u64 + (1 << 30)
-                    }
-                };
-                // the bytes of this machine's expert matrices of type ty (bb bytes a block)
-                let of = |ty: u32, bb: usize| -> u64 {
-                    w.file
-                        .experts
-                        .iter()
-                        .filter(|x| mine(x.layer))
-                        .map(|x| {
-                            let one: u64 = x
-                                .pack
-                                .pieces()
-                                .into_iter()
-                                .filter(|m| m.ty == ty && m.rows % 4 == 0)
-                                .map(|m| m.rows as u64 * (m.cols as u64 / kernels::QK as u64) * bb as u64)
-                                .sum();
-                            one * x.n_expert as u64
-                        })
-                        .sum()
-                };
-                // and the layers' own matrices of type ty, which get the same copies (klay_dense_mats: every layer's,
-                // on a pipeline machine too, unless TORC_KLAY_DENSE=0)
-                let dense_on = !crate::switches::is("TORC_KLAY_DENSE", "0");
-                let dense = |ty: u32| -> u64 {
-                    w.file
-                        .tensors
-                        .iter()
-                        .filter(|t| dense_on && t.ty == ty && t.name.starts_with("blk."))
-                        .filter(|t| t.dims[1..t.n_dims as usize].iter().product::<u64>() % 4 == 0)
-                        .map(|t| t.bytes)
-                        .sum()
-                };
-                let (s3, x3) = (of(21, kernels::IQ3_S_BLOCK) + dense(21), of(18, kernels::IQ3_XXS_BLOCK) + dense(18));
-                // IQ3_XXS copies only when asked for (repack::iq3xxs_nibbles), so the room is judged on what will be
-                // made
-                if x3 > 0 && !crate::repack::iq3xxs_nibbles() {
+                let Iq3Room { s3, x3, x3_off, extra, room, own } = iq3_room(&w.file);
+                if x3_off {
                     eprintln!("klay: IQ3_XXS experts as nibbles off (TORC_KLAY_IQ3=1 turns it on)");
                 }
-                let x3 = if crate::repack::iq3xxs_nibbles() { x3 } else { 0 };
                 if s3 + x3 > 0 {
-                    let lb = kernels::neon::IQ3S_LAY_BLOCK as u64;
-                    let grow = |bytes: u64, sb: usize| bytes * (lb - sb as u64) / sb as u64;
-                    let extra = grow(s3, kernels::IQ3_S_BLOCK) + grow(x3, kernels::IQ3_XXS_BLOCK);
-                    let room = total_phys().is_some_and(|t| touched + extra <= t / 10 * 8);
                     crate::repack::set_iq3_room(room);
                     let kinds = match (s3 > 0, x3 > 0) {
                         (true, true) => "IQ3_S and IQ3_XXS",

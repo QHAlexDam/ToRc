@@ -73,15 +73,53 @@ pub fn bf16_matmul_q8k(
         }
         return;
     }
-    let mut wf = vec![0f32; rows * cols];
+    // the widened rows and vectors go in this thread's buffers, kept between calls, instead of a fresh rows x cols
+    // allocation each call (a prompt calls this for every chunk of rows of a BF16 matrix in every layer)
+    WIDE.with(|cell| {
+        let mut bufs = cell.borrow_mut();
+        let (wf, xf, d) = &mut *bufs;
+        widened(w, row_bytes, rows, x, nv, y, y_stride, nb, cols, wf, xf, d);
+    });
+}
+
+thread_local! {
+    static WIDE: core::cell::RefCell<(Vec<f32>, Vec<f32>, Vec<f32>)> =
+        const { core::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+/// Grows v to at least n elements (the contents are overwritten before they are read).
+fn at_least(v: &mut Vec<f32>, n: usize) {
+    if v.len() < n {
+        v.resize(n, 0.0);
+    }
+}
+
+/// bf16_matmul_q8k for two or more vectors, in the buffers wf, xf and d.
+#[allow(clippy::too_many_arguments)]
+fn widened(
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: &[BlockQ8K],
+    nv: usize,
+    y: &mut [f32],
+    y_stride: usize,
+    nb: usize,
+    cols: usize,
+    wf: &mut Vec<f32>,
+    xf: &mut Vec<f32>,
+    d: &mut Vec<f32>,
+) {
+    at_least(wf, rows * cols);
+    at_least(xf, VB.min(nv) * cols);
+    at_least(d, VB.min(nv) * nb);
+    let wf = &mut wf[..rows * cols];
     for (r, row) in wf.chunks_exact_mut(cols).enumerate() {
         let wr = &w[r * row_bytes..r * row_bytes + nb * BF16_BLOCK];
         for (f, c) in row.iter_mut().zip(wr.chunks_exact(2)) {
             *f = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
         }
     }
-    let mut xf = vec![0f32; VB.min(nv) * cols];
-    let mut d = vec![0f32; VB.min(nv) * nb];
     for v0 in (0..nv).step_by(VB) {
         let n = VB.min(nv - v0);
         for j in 0..n {

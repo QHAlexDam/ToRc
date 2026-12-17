@@ -600,7 +600,8 @@ pub mod neon {
         }
     }
 
-    /// One row: as dot_scalar, with the same bits.
+    /// One row: as dot_scalar, with the same bits. Under TORC_MIX_PLANES=1 it reads the first plane only, as rows does,
+    /// so a lone row and a block of them never disagree (dot_scalar keeps the three planes).
     ///
     /// # Safety
     /// FEAT_DotProd.
@@ -609,9 +610,11 @@ pub mod neon {
         let bs = block_bytes(ty).expect("mixer type");
         assert!(w.len() >= bs * x.len());
         unsafe {
-            match ty {
-                Q8_0 => row::<Q8_0, false>(w.as_ptr(), x),
-                IQ4_NL => row::<IQ4_NL, false>(w.as_ptr(), x),
+            match (ty, super::one_plane()) {
+                (Q8_0, false) => row::<Q8_0, false>(w.as_ptr(), x),
+                (Q8_0, true) => row::<Q8_0, true>(w.as_ptr(), x),
+                (IQ4_NL, false) => row::<IQ4_NL, false>(w.as_ptr(), x),
+                (IQ4_NL, true) => row::<IQ4_NL, true>(w.as_ptr(), x),
                 _ => unreachable!(),
             }
         }

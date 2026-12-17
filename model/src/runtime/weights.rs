@@ -694,7 +694,19 @@ impl Weights {
                         })
                         .sum()
                 };
-                let (s3, x3) = (of(21, kernels::IQ3_S_BLOCK), of(18, kernels::IQ3_XXS_BLOCK));
+                // and the layers' own matrices of type ty, which get the same copies (klay_dense_mats: every layer's,
+                // on a pipeline machine too, unless TORC_KLAY_DENSE=0)
+                let dense_on = !crate::switches::is("TORC_KLAY_DENSE", "0");
+                let dense = |ty: u32| -> u64 {
+                    w.file
+                        .tensors
+                        .iter()
+                        .filter(|t| dense_on && t.ty == ty && t.name.starts_with("blk."))
+                        .filter(|t| t.dims[1..t.n_dims as usize].iter().product::<u64>() % 4 == 0)
+                        .map(|t| t.bytes)
+                        .sum()
+                };
+                let (s3, x3) = (of(21, kernels::IQ3_S_BLOCK) + dense(21), of(18, kernels::IQ3_XXS_BLOCK) + dense(18));
                 // IQ3_XXS copies only when asked for (repack::iq3xxs_nibbles), so the room is judged on what will be
                 // made
                 if x3 > 0 && !crate::repack::iq3xxs_nibbles() {
@@ -713,7 +725,7 @@ impl Weights {
                         _ => "IQ3_XXS",
                     };
                     eprintln!(
-                        "klay: {kinds} experts as nibbles {} ({} MB more than the {} MB of {kinds}{}{})",
+                        "klay: {kinds} as nibbles {} ({} MB more than the {} MB of {kinds}{}{})",
                         if crate::repack::iq3_nibbles() { "on" } else { "off" },
                         extra >> 20,
                         (s3 + x3) >> 20,

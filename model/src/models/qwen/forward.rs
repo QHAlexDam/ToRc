@@ -148,15 +148,22 @@ pub struct Model {
     /// the rows 0.. the main machine computes for the request in flight (0 for none)
     half_rows: usize,
     /// a pipeline worker's marks (OP_SAVE / OP_LOAD), by slot (pipe::MARK_SLOTS)
-    wmark: [Option<Vec<(Vec<f32>, Vec<u16>)>>; crate::pipe::MARK_SLOTS],
+    wmark: crate::pipe::MarkStore<Vec<(Vec<f32>, Vec<u16>)>>,
     /// dflash: capture each pass's layer-input rows at these layers (ascending), one n x d_model block per layer per
     /// pass, for the drafter's cache (dflash.rs); at most `cap` rows per layer are kept (0 = all)
     dcap: Option<(Vec<u32>, Vec<Vec<f32>>, usize)>,
 }
 
-/// A sequence's state at one point, to resume from there (save_mark / load_mark): the split, this machine's DeltaNet
-/// states, and whether it was taken through a pipeline worker (whose half is then in its slot of the same number).
-pub type Mark = (usize, Vec<(Vec<f32>, Vec<u16>)>, bool);
+/// A sequence's state at one point, to resume from there (try_save_mark / try_load_mark): the split, this machine's
+/// DeltaNet states, whether it was taken through a pipeline worker (whose half is then in its slot of the same number)
+/// and the id the worker keeps its half under (pipe::MARK_ID_SHIFT).
+#[derive(Clone)]
+pub struct Mark {
+    split: usize,
+    rec: Vec<(Vec<f32>, Vec<u16>)>,
+    piped: bool,
+    id: u32,
+}
 
 /// One sequence's state held outside the model, for a server with several slots (TORC_SLOTS): what seq_swap exchanges
 /// with the state the model holds. It is everything state_bytes says a sequence carries (each layer's keys and values
@@ -181,7 +188,7 @@ pub struct Seq {
     half_t0: Option<std::time::Instant>,
     half_topk: usize,
     half_rows: usize,
-    wmark: [Option<Vec<(Vec<f32>, Vec<u16>)>>; crate::pipe::MARK_SLOTS],
+    wmark: crate::pipe::MarkStore<Vec<(Vec<f32>, Vec<u16>)>>,
 }
 
 /// Read-ahead on single tokens: the next layer's gate applied to this layer's state guesses which experts it will
@@ -1784,33 +1791,6 @@ impl Model {
         v
     }
 
-    /// The state of the sequence here, on both machines when piped. The worker keeps its own half in `slot`, one mark
-    /// per slot: a server keeps its last prompt in slot 0 and its system prompt in slot 1.
-    pub fn save_mark(&self, slot: usize) -> Mark {
-        let piped = self.pipe().is_some();
-        if piped && let Err(e) = crate::pipe::control(self.split(), crate::pipe::OP_SAVE | crate::pipe::slot_bits(slot))
-        {
-            eprintln!("{e}");
-        }
-        (self.split(), self.save_rec(), piped)
-    }
-
-    /// Goes back to a mark of this sequence (with no clear_states since it was taken), restoring from the worker's
-    /// `slot` too when it was taken through the worker. A mark taken before a pull (TORC_PIPE_PULL, which copies the
-    /// worker's layers here at the prompt's end) goes back through the worker, because this machine's copies of its
-    /// layers are past the mark.
-    pub fn load_mark(&mut self, mk: &Mark, slot: usize) {
-        if mk.2 {
-            self.pipe_off = false;
-        }
-        self.psplit.set(mk.0);
-        self.load_rec(&mk.1);
-        if self.pipe().is_some()
-            && let Err(e) = crate::pipe::control(mk.0, crate::pipe::OP_LOAD | crate::pipe::slot_bits(slot))
-        {
-            eprintln!("{e}");
-        }
-    }
 
     /// This machine's layers l0..l1 at positions 0..npos, with everything a sequence carries there, as bytes: the
     /// layers' states (layer_state_bytes), the n-gram ring (with a u32 flag first) and, with `mtp`, the MTP block's
@@ -1995,25 +1975,32 @@ impl Model {
         self.wmark = Default::default();
     }
 
-    /// save_mark, failing when the worker did not take its half (a checkpoint must be both machines' or neither's).
+    /// The state of the sequence here, on both machines when piped: the worker keeps its own half in `slot` under a
+    /// new id (a server keeps its last prompt in slot 0, its system prompt in 1 and a long prompt's checkpoint in 2).
+    /// Fails when the worker's answer does not come back; the worker may still have taken its half, which is why a
+    /// load names the id it wants (pipe::MARK_ID_SHIFT).
     pub fn try_save_mark(&self, slot: usize) -> Result<Mark> {
         let piped = self.pipe().is_some();
+        let id = if piped { crate::pipe::next_mark_id() } else { 0 };
         if piped {
-            crate::pipe::control(self.split(), crate::pipe::OP_SAVE | crate::pipe::slot_bits(slot))?;
+            crate::pipe::control(self.split(), crate::pipe::OP_SAVE | crate::pipe::mark_bits(slot, id))?;
         }
-        Ok((self.split(), self.save_rec(), piped))
+        Ok(Mark { split: self.split(), rec: self.save_rec(), piped, id })
     }
 
-    /// load_mark, failing when the worker did not go back to its half (the worker answers an empty slot with an error,
-    /// so the two machines are never left at different points).
+    /// Goes back to a mark of this sequence (with no clear_states since it was taken), and the worker to its half of
+    /// the same mark when piped. Fails when the worker does not hold that mark (it answers with an error), so the two
+    /// machines are never left at different points. A mark taken before a pull (TORC_PIPE_PULL, which copies the
+    /// worker's layers here at the prompt's end) goes back through the worker, because this machine's copies of its
+    /// layers are past the mark.
     pub fn try_load_mark(&mut self, mk: &Mark, slot: usize) -> Result<()> {
-        if mk.2 {
+        if mk.piped {
             self.pipe_off = false;
         }
-        self.psplit.set(mk.0);
-        self.load_rec(&mk.1);
+        self.psplit.set(mk.split);
+        self.load_rec(&mk.rec);
         if self.pipe().is_some() {
-            crate::pipe::control(mk.0, crate::pipe::OP_LOAD | crate::pipe::slot_bits(slot))?;
+            crate::pipe::control(mk.split, crate::pipe::OP_LOAD | crate::pipe::mark_bits(slot, mk.id))?;
         }
         Ok(())
     }
@@ -2072,16 +2059,16 @@ impl Model {
             return Ok(self.layer_states(l0, l1, pos0 as usize));
         }
         if n == 0 && want & crate::pipe::OP_SAVE != 0 {
-            self.wmark[crate::pipe::slot_of(want)] = Some(self.save_rec());
+            let st = self.save_rec();
+            self.wmark.keep(want, st);
             return Ok(Vec::new());
         }
         if n == 0 && want & crate::pipe::OP_LOAD != 0 {
-            // an empty slot is an error (the connection drops and the main machine starts again from zero), never a
-            // quiet carry-on with whatever state the layers hold
-            let k = crate::pipe::slot_of(want);
-            let Some(mk) = self.wmark[k].take() else { return err(format!("no mark in slot {k}")) };
-            self.load_rec(&mk);
-            self.wmark[k] = Some(mk);
+            // a mark this worker does not hold under that id is an error (the connection drops and the main machine
+            // starts again from zero), never a quiet carry-on with another point's state
+            let st = self.wmark.take(want)?;
+            self.load_rec(&st);
+            self.wmark.give_back(want, st);
             return Ok(Vec::new());
         }
         if n == 0 && want & crate::pipe::OP_RESET != 0 {

@@ -73,7 +73,7 @@ pub const NONE: u32 = u32::MAX;
 /// The pipe protocol version. Both machines must run the same one: any change to what goes over the wire (a new op,
 /// field or frame, or a different layout of the bytes) moves it on, so a mismatched pair refuses at the hello instead
 /// of misreading each other.
-const VERSION: u32 = 14;
+const VERSION: u32 = 15;
 /// The version's own bits in the hello's version word (above them: the lane, and RESUME).
 const VERSION_MASK: u32 = 0xffff;
 /// Protocol 12: the main machine's lane (TORC_SLOTS: its slot), in the hello's version word. Protocol 13: a block's
@@ -593,16 +593,86 @@ pub const OP_RESET: u32 = 64;
 pub const OP_SAVE: u32 = 128;
 pub const OP_LOAD: u32 = 256;
 /// The worker's mark slots: on the qwen engine 0 for the server's last prompt, 1 for its system prompt, and 2 for a
-/// long prompt's checkpoint; Inkling keeps the ends of its last four prompts in 0..4. The slot rides in bits 16.. of
+/// long prompt's checkpoint; Inkling keeps the ends of its last four prompts in 0..4. The slot rides in bits 16..18 of
 /// an OP_SAVE / OP_LOAD, which have no tokens, so KEPT and TOPK never ride on them.
 pub const MARK_SLOTS: usize = 4;
+/// Protocol 15: the mark's id rides in bits 18.. of an OP_SAVE / OP_LOAD (qwen engine; Inkling sends 0). The worker
+/// keeps the last two marks of each slot and goes back only to the one with the id asked for. The id is what keeps the
+/// two machines at the same point: a save whose reply is lost has still happened on the worker, so a slot alone would
+/// send the worker to the newer mark while the main machine goes back to the older one.
+pub const MARK_ID_SHIFT: u32 = 18;
+const MARK_ID_MASK: u32 = (1 << (32 - MARK_ID_SHIFT)) - 1;
+const _: () = assert!(MARK_SLOTS.is_power_of_two() && MARK_SLOTS << 16 <= 1 << MARK_ID_SHIFT);
 
 pub fn slot_bits(slot: usize) -> u32 {
     (slot.min(MARK_SLOTS - 1) as u32) << 16
 }
 
 pub fn slot_of(want: u32) -> usize {
-    ((want >> 16) as usize).min(MARK_SLOTS - 1)
+    (want >> 16) as usize & (MARK_SLOTS - 1)
+}
+
+/// The slot and id bits of an OP_SAVE / OP_LOAD.
+pub fn mark_bits(slot: usize, id: u32) -> u32 {
+    slot_bits(slot) | (id & MARK_ID_MASK) << MARK_ID_SHIFT
+}
+
+/// The mark id an OP_SAVE / OP_LOAD carries.
+pub fn mark_id_of(want: u32) -> u32 {
+    want >> MARK_ID_SHIFT & MARK_ID_MASK
+}
+
+/// A pipeline worker's marks (protocol 15, the qwen engine): by slot, the last two, oldest first, each under the id
+/// the main machine gave it. Two, because the main machine goes back to the older one when the newer one's save was
+/// not answered.
+#[derive(Clone)]
+pub struct MarkStore<T>([Vec<(u32, T)>; MARK_SLOTS]);
+
+impl<T> Default for MarkStore<T> {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| Vec::new()))
+    }
+}
+
+impl<T: Default> MarkStore<T> {
+    /// Keeps `st` as the mark an OP_SAVE names (its slot and id), dropping the slot's oldest when it holds two.
+    pub fn keep(&mut self, want: u32, st: T) {
+        let s = &mut self.0[slot_of(want)];
+        if s.len() == 2 {
+            s.remove(0);
+        }
+        s.push((mark_id_of(want), st));
+    }
+
+    /// Takes out the state of the mark an OP_LOAD names, to be loaded and given back (give_back). An error when the
+    /// slot does not hold exactly one mark of that id: the two machines must go back to the same point or not at all.
+    pub fn take(&mut self, want: u32) -> Result<T> {
+        let (k, id) = (slot_of(want), mark_id_of(want));
+        let at: Vec<usize> = (0..self.0[k].len()).filter(|&i| self.0[k][i].0 == id).collect();
+        let [i] = at[..] else { return err(format!("no single mark {id} in slot {k}")) };
+        Ok(std::mem::take(&mut self.0[k][i].1))
+    }
+
+    /// Puts back what take took out.
+    pub fn give_back(&mut self, want: u32, st: T) {
+        let (k, id) = (slot_of(want), mark_id_of(want));
+        if let Some(m) = self.0[k].iter_mut().find(|m| m.0 == id) {
+            m.1 = st;
+        }
+    }
+}
+
+static MARK_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A new mark id (1..=MARK_ID_MASK, then round again; never 0). After a wrap a slot's two marks could carry the same
+/// id; the worker refuses to choose between them (Model::hc_back), which costs a read from zero, never a wrong state.
+pub fn next_mark_id() -> u32 {
+    loop {
+        let v = MARK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) & MARK_ID_MASK;
+        if v != 0 {
+            return v;
+        }
+    }
 }
 
 /// Sends a control request to the worker (for its layers from `split`), if there is one, and reads its empty reply.
@@ -1866,5 +1936,38 @@ mod settings_tests {
         let mut s = TcpStream::connect(a).unwrap();
         let e = recv(&mut s, &mut out).expect_err("a damaged reply is refused");
         assert!(e.0.contains("arrived damaged"), "{}", e.0);
+    }
+
+    /// Protocol 15: a slot keeps its last two marks and a load names one by its id. A save whose answer the main
+    /// machine never read has still happened on the worker, and going back to the mark before it still works; an id
+    /// the slot does not hold is an error, never another point's state.
+    #[test]
+    fn marks_are_found_by_id() {
+        let save = |slot, id| OP_SAVE | mark_bits(slot, id);
+        let load = |slot, id| OP_LOAD | mark_bits(slot, id);
+        let mut m = MarkStore::<Vec<u8>>::default();
+        m.keep(save(2, 7), vec![7]);
+        m.keep(save(2, 8), vec![8]);
+        for id in [7u32, 8] {
+            let st = m.take(load(2, id)).expect("a mark the slot holds");
+            assert_eq!(st, vec![id as u8]);
+            m.give_back(load(2, id), st);
+        }
+        m.keep(save(2, 9), vec![9]);
+        assert!(m.take(load(2, 7)).is_err(), "the oldest of three is gone");
+        assert!(m.take(load(1, 8)).is_err(), "a mark is found in its own slot only");
+        assert_eq!(m.take(load(2, 9)).unwrap(), vec![9]);
+        // after a wrap a slot can hold one id twice: refused rather than guessed
+        m.keep(save(3, 5), vec![1]);
+        m.keep(save(3, 5), vec![2]);
+        assert!(m.take(load(3, 5)).is_err());
+        // the slot, the id and the op bits never spill into each other
+        for slot in 0..MARK_SLOTS {
+            for id in [1u32, 2, MARK_ID_MASK, MARK_ID_MASK + 1] {
+                let w = save(slot, id);
+                assert_eq!((slot_of(w), mark_id_of(w), w & 0xffff), (slot, id & MARK_ID_MASK, OP_SAVE));
+            }
+        }
+        assert!((0..40_000).all(|_| next_mark_id() != 0));
     }
 }

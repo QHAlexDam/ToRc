@@ -571,6 +571,7 @@ impl Model {
             st.read_exact(kb)
                 .and_then(|_| st.read_exact(gb))
                 .map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))?;
+            crate::pipe::read_check(&mut st, "the head's input", &[&lb, kb, gb])?;
             let tm = std::time::Instant::now();
             let out = self.w.head()?;
             let m = Mat::of(&out);
@@ -1362,6 +1363,7 @@ impl Model {
                         let at = sb.len();
                         sb.resize(at + k, 0);
                         rs.read_exact(&mut sb[at..]).map_err(io)?;
+                        crate::pipe::read_check(&mut rs, "a layer's state", &[&lb, &sb[at..]])?;
                     }
                 }
                 lg.resize(if rows { last.len() * nv } else { 0 }, 0.0);

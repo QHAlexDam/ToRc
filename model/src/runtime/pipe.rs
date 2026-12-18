@@ -36,6 +36,14 @@
 //! own, keeps a sequence per lane and runs one request at a time, in the order they came (Lanes), so one slot's half
 //! of a token runs on the worker while another slot's runs on the main machine. Any other worker serves one connection
 //! at a time, lane 0 only.
+//!
+//! Protocol 14: every request, reply and early frame ends with a check (check64, 8 bytes) over all of its bytes, and
+//! the machine that reads it compares. TCP's own checksum is not enough here: on a USB4 link with checksum offload
+//! (Windows' default for its USB4 network adapter) nothing verifies it, and such a link was measured delivering one
+//! segment's bytes in another's place about once in 70 GB, which changed a prompt block's rows without any error. A
+//! frame that fails the check is an error like a dropped link: the worker hangs up, the main machine's read fails,
+//! and a server reconnects and reads again from its last mark (reconnect_resume). The hello has no check, so that
+//! an older machine still reads it and refuses.
 
 use format::{Result, err};
 use std::io::{Read, Write};
@@ -65,7 +73,7 @@ pub const NONE: u32 = u32::MAX;
 /// The pipe protocol version. Both machines must run the same one: any change to what goes over the wire (a new op,
 /// field or frame, or a different layout of the bytes) moves it on, so a mismatched pair refuses at the hello instead
 /// of misreading each other.
-const VERSION: u32 = 13;
+const VERSION: u32 = 14;
 /// The version's own bits in the hello's version word (above them: the lane, and RESUME).
 const VERSION_MASK: u32 = 0xffff;
 /// Protocol 12: the main machine's lane (TORC_SLOTS: its slot), in the hello's version word. Protocol 13: a block's
@@ -274,10 +282,12 @@ fn send_pair_on(s: &mut TcpStream, v: [u32; 3]) -> std::io::Result<()> {
     for x in [SETOP, v[0], v[1], v[2], 0] {
         b.extend(x.to_le_bytes());
     }
-    s.write_all(&b)?;
+    s.write_all(&seal(b))?;
     let (us, k) = (read_u32(s)?, read_u32(s)?);
     let mut r = [0u8; 4];
     s.read_exact(&mut r)?;
+    read_check(s, "the worker's answer", &[&us.to_le_bytes(), &k.to_le_bytes(), &r])
+        .map_err(|e| std::io::Error::other(e.0))?;
     if k != 1 || f32::from_le_bytes(r) != 1.0 {
         // what came back instead, to tell a refusal from a stream out of step
         return Err(std::io::Error::other(format!(
@@ -651,6 +661,7 @@ fn drain(s: &mut TcpStream) -> Result<()> {
         if k != 0 {
             return err(format!("two boxes (pipeline): {k} values where an empty reply was due"));
         }
+        read_check(s, "a reply", &[&us.to_le_bytes(), &k.to_le_bytes()])?;
     }
     Ok(())
 }
@@ -671,7 +682,7 @@ pub fn mark_op(split: usize, op: u32, key: u64, npos: usize) -> Result<bool> {
     for v in [KEYOP, split as u32 | op << 16, key as u32, (key >> 32) as u32, npos as u32] {
         b.extend(v.to_le_bytes());
     }
-    s.write_all(&b).map_err(io)?;
+    s.write_all(&seal(b)).map_err(io)?;
     let mut r = [0.0f32];
     recv(&mut s, &mut r)?;
     Ok(r[0] == 1.0)
@@ -689,14 +700,92 @@ pub fn head_split(xq: kernels::Q8s, r0: usize, r1: usize, out: &mut [f32], local
     }
     b.extend_from_slice(kb);
     b.extend_from_slice(gb);
-    s.write_all(&b).map_err(io)?;
+    s.write_all(&seal(b)).map_err(io)?;
     local();
     recv(&mut s, &mut out[..r1 - r0])
 }
 
+/// The frame check (protocol 14): a 64-bit hash of the parts' bytes in order, four lanes of 8 bytes a step. It is
+/// for a link's accidents (bytes changed, missing or out of place), not for an adversary.
+pub fn check64(parts: &[&[u8]]) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    let round = |v: u64, x: u64| v.wrapping_add(x.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+    let word = |c: &[u8]| u64::from_le_bytes(c.try_into().unwrap());
+    let mut acc = P3;
+    for p in parts {
+        let mut v = [P1.wrapping_add(P2), P2, 0, 0u64.wrapping_sub(P1)];
+        let mut st = p.chunks_exact(32);
+        for c in &mut st {
+            for (i, v) in v.iter_mut().enumerate() {
+                *v = round(*v, word(&c[8 * i..8 * i + 8]));
+            }
+        }
+        let mut h = v[0].rotate_left(1) ^ v[1].rotate_left(7) ^ v[2].rotate_left(12) ^ v[3].rotate_left(18);
+        h = h.wrapping_add(p.len() as u64);
+        let mut t = st.remainder().chunks_exact(8);
+        for c in &mut t {
+            h = (h ^ round(0, word(c))).rotate_left(27).wrapping_mul(P1).wrapping_add(P3);
+        }
+        for &b in t.remainder() {
+            h = (h ^ (b as u64).wrapping_mul(P3)).rotate_left(11).wrapping_mul(P1);
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(P2);
+        h ^= h >> 29;
+        acc = (acc ^ h).rotate_left(27).wrapping_mul(P1).wrapping_add(P3);
+    }
+    acc ^ (acc >> 32)
+}
+
+/// The frames that failed their check on this machine since it started.
+static DAMAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A frame's bytes did not match its check: counted and said, and an error for the caller.
+fn damaged(what: &str, bytes: usize) -> format::Error {
+    let n = DAMAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let e = format!(
+        "two boxes (pipeline): {what} of {bytes} bytes arrived damaged (the link changed it on the way; number {n} since \
+         this start)"
+    );
+    eprintln!("{e}");
+    format::Error(e)
+}
+
+/// Appends a frame's check to it.
+fn seal(mut b: Vec<u8>) -> Vec<u8> {
+    let c = check64(&[&b]);
+    b.extend(c.to_le_bytes());
+    b
+}
+
+/// Reads the check that ends a frame and compares it with the frame's parts as they were read.
+pub fn read_check(s: &mut TcpStream, what: &str, parts: &[&[u8]]) -> Result<()> {
+    let mut c = [0u8; 8];
+    s.read_exact(&mut c).map_err(io)?;
+    if u64::from_le_bytes(c) != check64(parts) {
+        return Err(damaged(what, parts.iter().map(|p| p.len()).sum()));
+    }
+    Ok(())
+}
+
+/// TORC_PIPE_DAMAGE=N (a test switch): this process changes one byte of the Nth frame of rows it sends (a main
+/// machine's Nth request with rows, a worker's Nth reply with values), after its check was made, as the link would.
+fn test_damage(b: &mut [u8], head: usize) {
+    static N: std::sync::LazyLock<u64> =
+        std::sync::LazyLock::new(|| crate::switches::num::<u64>("TORC_PIPE_DAMAGE").unwrap_or(0));
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if *N > 0 && b.len() > head + 8 && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == *N {
+        let at = head + (b.len() - head - 8) / 2;
+        b[at] ^= 0x10;
+        eprintln!("two boxes (pipeline): TORC_PIPE_DAMAGE: changed byte {at} of a frame of {} bytes", b.len());
+    }
+}
+
 /// A request's bytes.
 pub fn request(s: usize, pos0: u32, tokens: &[u32], want: u32, res: &[f32]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(20 + tokens.len() * 4 + res.len() * 4);
+    let mut b = Vec::with_capacity(28 + tokens.len() * 4 + res.len() * 4);
     for v in [MAGIC, s as u32, pos0, tokens.len() as u32, want] {
         b.extend(v.to_le_bytes());
     }
@@ -705,6 +794,10 @@ pub fn request(s: usize, pos0: u32, tokens: &[u32], want: u32, res: &[f32]) -> V
     }
     // SAFETY: the f32s viewed as bytes
     b.extend_from_slice(unsafe { std::slice::from_raw_parts(res.as_ptr() as *const u8, res.len() * 4) });
+    let mut b = seal(b);
+    if !res.is_empty() {
+        test_damage(&mut b, 20 + tokens.len() * 4);
+    }
     b
 }
 
@@ -731,7 +824,8 @@ pub fn recv(s: &mut TcpStream, out: &mut [f32]) -> Result<()> {
     }
     // SAFETY: f32 has no invalid bit patterns
     let b = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, k * 4) };
-    s.read_exact(b).map_err(io)
+    s.read_exact(b).map_err(io)?;
+    read_check(s, "a reply", &[&us.to_le_bytes(), &(k as u32).to_le_bytes(), b])
 }
 
 /// The most f32s a reply that gives its own length (recv_any) may claim. A whole-context state pull is well under it
@@ -752,6 +846,7 @@ pub fn recv_any(s: &mut TcpStream) -> Result<Vec<f32>> {
     // SAFETY: f32 has no invalid bit patterns
     let b = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, k * 4) };
     s.read_exact(b).map_err(io)?;
+    read_check(s, "a reply", &[&us.to_le_bytes(), &(k as u32).to_le_bytes(), b])?;
     Ok(out)
 }
 
@@ -769,12 +864,13 @@ pub fn recv_with_hidden(s: &mut TcpStream, out: &mut [f32], hidden: &mut [f32]) 
     if k != out.len() + hidden.len() {
         return err(format!("two boxes (pipeline): {k} floats back, {} asked", out.len() + hidden.len()));
     }
-    for v in [out, hidden] {
-        // SAFETY: f32 has no invalid bit patterns
-        let b = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4) };
-        s.read_exact(b).map_err(io)?;
-    }
-    Ok(())
+    // SAFETY: f32 has no invalid bit patterns
+    let ob = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
+    // SAFETY: as above
+    let hb = unsafe { std::slice::from_raw_parts_mut(hidden.as_mut_ptr() as *mut u8, hidden.len() * 4) };
+    s.read_exact(ob).map_err(io)?;
+    s.read_exact(hb).map_err(io)?;
+    read_check(s, "a reply", &[&us.to_le_bytes(), &(k as u32).to_le_bytes(), ob, hb])
 }
 
 /// In `want`: also send the out-normed hidden rows after the logits (the main machine's MTP block drafts from them).
@@ -1185,6 +1281,9 @@ fn serve_conn<M: Worker>(
                 eprintln!("two boxes (pipeline): main box runs this model (context {ctx}, ours {nctx})");
                 continue;
             }
+            if (g(0) == KEYOP || g(0) == SETOP) && read_check(&mut s, "a request", &[&h]).is_err() {
+                break;
+            }
             if g(0) == KEYOP {
                 let (l0, op, key, npos) =
                     ((g(1) & 0xffff) as usize, g(1) >> 16, g(2) as u64 | (g(3) as u64) << 32, g(4));
@@ -1200,7 +1299,7 @@ fn serve_conn<M: Worker>(
                 b.extend(((t.elapsed().as_secs_f64() * 1e6) as u32).to_le_bytes());
                 b.extend(1u32.to_le_bytes());
                 b.extend((ok as u32 as f32).to_le_bytes());
-                if let Err(e) = s.write_all(&b).and_then(|_| s.flush()) {
+                if let Err(e) = s.write_all(&seal(b)).and_then(|_| s.flush()) {
                     eprintln!("two boxes (pipeline): {e}");
                     break;
                 }
@@ -1215,7 +1314,7 @@ fn serve_conn<M: Worker>(
                 b.extend(0u32.to_le_bytes());
                 b.extend(1u32.to_le_bytes());
                 b.extend(1.0f32.to_le_bytes());
-                if let Err(e) = s.write_all(&b).and_then(|_| s.flush()) {
+                if let Err(e) = s.write_all(&seal(b)).and_then(|_| s.flush()) {
                     eprintln!("two boxes (pipeline): {e}");
                     break;
                 }
@@ -1235,6 +1334,9 @@ fn serve_conn<M: Worker>(
                     eprintln!("two boxes (pipeline): {e}");
                     break;
                 }
+                if read_check(&mut s, "a request", &[&h, kb, gb]).is_err() {
+                    break;
+                }
                 let y = match m.head_rows(xq.view(), r0, r1) {
                     Ok(y) => y,
                     Err(e) => {
@@ -1247,6 +1349,7 @@ fn serve_conn<M: Worker>(
                 b.extend((y.len() as u32).to_le_bytes());
                 // SAFETY: the f32s viewed as bytes
                 b.extend_from_slice(unsafe { std::slice::from_raw_parts(y.as_ptr() as *const u8, y.len() * 4) });
+                let b = seal(b);
                 if b.len() > REPLY_IN_TURN {
                     drop(turn);
                 }
@@ -1279,6 +1382,11 @@ fn serve_conn<M: Worker>(
             let rb = unsafe { std::slice::from_raw_parts_mut(res.as_mut_ptr() as *mut u8, len * 4) };
             if let Err(e) = s.read_exact(&mut tb).and_then(|_| s.read_exact(rb)) {
                 eprintln!("two boxes (pipeline): {e}");
+                break;
+            }
+            // a request the link changed is not run: the connection ends, and the main machine reads again from its
+            // last mark on a new one (its read of this request's reply fails)
+            if read_check(&mut s, "a request", &[&h, &tb, rb]).is_err() {
                 break;
             }
             let tokens: Vec<u32> = tb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -1365,10 +1473,10 @@ fn serve_conn<M: Worker>(
                     });
                     let r = {
                         let mut early = |b: &[u8]| -> std::io::Result<()> {
-                            let mut f = Vec::with_capacity(4 + b.len());
+                            let mut f = Vec::with_capacity(12 + b.len());
                             f.extend((b.len() as u32).to_le_bytes());
                             f.extend_from_slice(b);
-                            tx.send(f).map_err(|_| std::io::Error::other("the state frames' writer stopped"))
+                            tx.send(seal(f)).map_err(|_| std::io::Error::other("the state frames' writer stopped"))
                         };
                         m.hc_back(&tokens, pos0, l0, res, want, &mut early)
                     };
@@ -1380,8 +1488,10 @@ fn serve_conn<M: Worker>(
             } else {
                 // the head split's early frame goes out from inside hc_back, before the worker's share of the head
                 let mut early = |b: &[u8]| -> std::io::Result<()> {
-                    s.write_all(&(b.len() as u32).to_le_bytes())?;
+                    let len = (b.len() as u32).to_le_bytes();
+                    s.write_all(&len)?;
                     s.write_all(b)?;
+                    s.write_all(&check64(&[&len, b]).to_le_bytes())?;
                     s.flush()
                 };
                 m.hc_back(&tokens, pos0, l0, res, want, &mut early)
@@ -1411,6 +1521,10 @@ fn serve_conn<M: Worker>(
             b.extend((out.len() as u32).to_le_bytes());
             // SAFETY: the f32s viewed as bytes
             b.extend_from_slice(unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 4) });
+            let mut b = seal(b);
+            if !out.is_empty() {
+                test_damage(&mut b, 8);
+            }
             // a reply too big for the socket's buffers could block until the main machine reads it, which it may
             // do only after a turn of its own (half_step): the turn goes back first. A small one goes out at once,
             // and inside the turn, so the next lane's pass does not start ahead of it and hold it up
@@ -1599,5 +1713,99 @@ mod settings_tests {
         assert_eq!(crate::moe::guided(), !own);
         send_pair_on(&mut s, [NONE; 3]).unwrap();
         assert_eq!(crate::moe::guided(), own);
+    }
+
+    /// A worker whose layers hand a request's rows straight back, so a round trip shows both checks.
+    struct Echo;
+
+    impl Worker for Echo {
+        fn n_ctx(&self) -> usize {
+            4096
+        }
+        fn res_len(&self, _l0: usize, n: usize) -> usize {
+            n * 4
+        }
+        fn clear_states(&mut self) {}
+        fn clear_marks(&mut self) {}
+        fn worker_mark(&mut self, _op: u32, _key: u64, _l0: usize, _npos: usize) -> Result<bool> {
+            Ok(false)
+        }
+        fn head_rows(&self, _xq: kernels::Q8s, _r0: usize, _r1: usize) -> Result<Vec<f32>> {
+            Ok(Vec::new())
+        }
+        fn hc_back(
+            &mut self,
+            _tokens: &[u32],
+            _pos0: u32,
+            _l0: usize,
+            res: Vec<f32>,
+            _want: u32,
+            _early: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+        ) -> Result<Vec<f32>> {
+            Ok(res)
+        }
+    }
+
+    /// The check tells a changed byte, a missing byte and two segments that changed places.
+    #[test]
+    fn check64_tells_a_links_accidents() {
+        let a: Vec<u8> = (0..8000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let c = check64(&[&a]);
+        assert_eq!(c, check64(&[&a]));
+        for at in [0, 1, 31, 32, 4000, 7992, 7999] {
+            let mut b = a.clone();
+            b[at] ^= 1;
+            assert_ne!(c, check64(&[&b]), "a changed byte at {at}");
+        }
+        assert_ne!(c, check64(&[&a[..7999]]));
+        let mut b = a.clone();
+        let (x, y) = b.split_at_mut(4000);
+        x[1000..2460].swap_with_slice(&mut y[..1460]);
+        assert_ne!(c, check64(&[&b]), "two segments changed places");
+        // a frame's parts are told apart from the same bytes cut elsewhere
+        assert_ne!(check64(&[&a[..20], &a[20..]]), check64(&[&a[..24], &a[24..]]));
+    }
+
+    /// Protocol 14 end to end over a local socket: a request and its reply pass their checks; a request with one byte
+    /// changed on the way is not run (the worker hangs up, so the read of its reply fails); a reply with one byte
+    /// changed is refused by the machine that reads it.
+    #[test]
+    fn frames_carry_a_check() {
+        let _ = IDENT.set((0x1234_5678_9abc_def0, 4096, 7));
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let a = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let _ = serve_on(&mut Echo, l);
+        });
+        let rows: Vec<f32> = (0..8).map(|i| i as f32 * 0.37 - 1.0).collect();
+        let mut s = connect(&a, false, 0).expect("the worker answers the hello");
+        s.write_all(&request(0, 0, &[5, 6], 2, &rows)).unwrap();
+        let mut out = vec![0.0f32; 8];
+        recv(&mut s, &mut out).unwrap();
+        assert_eq!(out, rows);
+        let mut rq = request(0, 2, &[7, 8], 2, &rows);
+        rq[40] ^= 0x10;
+        s.write_all(&rq).unwrap();
+        assert!(recv(&mut s, &mut out).is_err(), "a damaged request must not be answered");
+
+        // a reply damaged on the way to the main machine
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let a = l.local_addr().unwrap();
+        let rows2 = rows.clone();
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut b = Vec::new();
+            b.extend(7u32.to_le_bytes());
+            b.extend(8u32.to_le_bytes());
+            for v in &rows2 {
+                b.extend(v.to_le_bytes());
+            }
+            let mut b = seal(b);
+            b[20] ^= 0x10;
+            c.write_all(&b).unwrap();
+        });
+        let mut s = TcpStream::connect(a).unwrap();
+        let e = recv(&mut s, &mut out).expect_err("a damaged reply is refused");
+        assert!(e.0.contains("arrived damaged"), "{}", e.0);
     }
 }

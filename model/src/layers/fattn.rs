@@ -486,8 +486,8 @@ mod fast {
         #[target_feature(enable = "dotprod,i8mm")]
         ///
         /// # Safety
-        /// The CPU has FEAT_DotProd and FEAT_I8MM; kp holds np pairs of hd x 2 bytes packed by pack8, hp and lp hold the
-        /// queries packed the same way, and sums has a row for every position the pairs score (np x 2).
+        /// The CPU has FEAT_DotProd and FEAT_I8MM; kp holds np pairs of hd x 2 bytes packed by pack8, hp and lp hold
+        /// the queries packed the same way, and sums has a row for every position the pairs score (np x 2).
         pub(super) unsafe fn dots_packed<const NS: usize>(
             kp: &[i8],
             hp: &[i8],

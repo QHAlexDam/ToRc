@@ -912,7 +912,8 @@ impl X4 for Q4x4 {
     const BIAS: bool = true;
     #[inline(always)]
     unsafe fn ops(g: *const u8, t: usize) -> [int8x16_t; 4] {
-        // SAFETY: the trait's contract: g is valid for GROUP (72) bytes; with t < 2 the loads end by 8 + 32 t + 32 <= 72
+        // SAFETY: the trait's contract: g is valid for GROUP (72) bytes; with t < 2 the loads end by 8 + 32 t + 32 <=
+        // 72
         unsafe {
             let (r1, r2) = (vld1q_u8(g.add(8 + 32 * t)), vld1q_u8(g.add(24 + 32 * t)));
             let m15 = vdupq_n_u8(15);
@@ -930,7 +931,8 @@ impl X4 for Q8x4 {
     const BIAS: bool = false;
     #[inline(always)]
     unsafe fn ops(g: *const u8, t: usize) -> [int8x16_t; 4] {
-        // SAFETY: the trait's contract: g is valid for GROUP (136) bytes; with t < 2 the loads end by 8 + 64 t + 64 <= 136
+        // SAFETY: the trait's contract: g is valid for GROUP (136) bytes; with t < 2 the loads end by 8 + 64 t + 64 <=
+        // 136
         unsafe {
             let p = g.add(8 + 64 * t) as *const i8;
             [vld1q_s8(p), vld1q_s8(p.add(16)), vld1q_s8(p.add(32)), vld1q_s8(p.add(48))]

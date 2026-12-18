@@ -708,25 +708,75 @@ pub fn head_split(xq: kernels::Q8s, r0: usize, r1: usize, out: &mut [f32], local
 /// The frame check (protocol 14): a 64-bit hash of the parts' bytes in order, four lanes of 8 bytes a step. It is
 /// for a link's accidents (bytes changed, missing or out of place), not for an adversary.
 pub fn check64(parts: &[&[u8]]) -> u64 {
-    const P1: u64 = 0x9E37_79B1_85EB_CA87;
-    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-    const P3: u64 = 0x1656_67B1_9E37_79F9;
-    let round = |v: u64, x: u64| v.wrapping_add(x.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
-    let word = |c: &[u8]| u64::from_le_bytes(c.try_into().unwrap());
-    let mut acc = P3;
+    let mut c = Check64::new();
     for p in parts {
-        let mut v = [P1.wrapping_add(P2), P2, 0, 0u64.wrapping_sub(P1)];
+        c.add(p);
+    }
+    c.finish()
+}
+
+const P1: u64 = 0x9E37_79B1_85EB_CA87;
+const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const P3: u64 = 0x1656_67B1_9E37_79F9;
+
+fn round64(v: u64, x: u64) -> u64 {
+    v.wrapping_add(x.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1)
+}
+
+fn word64(c: &[u8]) -> u64 {
+    u64::from_le_bytes(c.try_into().unwrap())
+}
+
+/// The check over one byte stream, fed in pieces: four lanes of 8 bytes per 32-byte stripe, a stripe cut across two
+/// pieces waits in `buf`, so the value depends only on the bytes and their order, never on where they were cut.
+struct Check64 {
+    v: [u64; 4],
+    buf: [u8; 32],
+    held: usize,
+    len: u64,
+}
+
+impl Check64 {
+    fn new() -> Self {
+        Check64 { v: [P1.wrapping_add(P2), P2, 0, 0u64.wrapping_sub(P1)], buf: [0; 32], held: 0, len: 0 }
+    }
+
+    fn stripe(&mut self, c: &[u8]) {
+        for (i, v) in self.v.iter_mut().enumerate() {
+            *v = round64(*v, word64(&c[8 * i..8 * i + 8]));
+        }
+    }
+
+    fn add(&mut self, mut p: &[u8]) {
+        self.len += p.len() as u64;
+        if self.held > 0 {
+            let k = (32 - self.held).min(p.len());
+            self.buf[self.held..self.held + k].copy_from_slice(&p[..k]);
+            self.held += k;
+            p = &p[k..];
+            if self.held < 32 {
+                return;
+            }
+            let b = self.buf;
+            self.stripe(&b);
+            self.held = 0;
+        }
         let mut st = p.chunks_exact(32);
         for c in &mut st {
-            for (i, v) in v.iter_mut().enumerate() {
-                *v = round(*v, word(&c[8 * i..8 * i + 8]));
-            }
+            self.stripe(c);
         }
+        let r = st.remainder();
+        self.buf[..r.len()].copy_from_slice(r);
+        self.held = r.len();
+    }
+
+    fn finish(&self) -> u64 {
+        let v = &self.v;
         let mut h = v[0].rotate_left(1) ^ v[1].rotate_left(7) ^ v[2].rotate_left(12) ^ v[3].rotate_left(18);
-        h = h.wrapping_add(p.len() as u64);
-        let mut t = st.remainder().chunks_exact(8);
+        h = h.wrapping_add(self.len);
+        let mut t = self.buf[..self.held].chunks_exact(8);
         for c in &mut t {
-            h = (h ^ round(0, word(c))).rotate_left(27).wrapping_mul(P1).wrapping_add(P3);
+            h = (h ^ round64(0, word64(c))).rotate_left(27).wrapping_mul(P1).wrapping_add(P3);
         }
         for &b in t.remainder() {
             h = (h ^ (b as u64).wrapping_mul(P3)).rotate_left(11).wrapping_mul(P1);
@@ -734,9 +784,9 @@ pub fn check64(parts: &[&[u8]]) -> u64 {
         h ^= h >> 33;
         h = h.wrapping_mul(P2);
         h ^= h >> 29;
-        acc = (acc ^ h).rotate_left(27).wrapping_mul(P1).wrapping_add(P3);
+        h = h.wrapping_mul(P3);
+        h ^ (h >> 32)
     }
-    acc ^ (acc >> 32)
 }
 
 /// The frames that failed their check on this machine since it started.
@@ -1762,8 +1812,17 @@ mod settings_tests {
         let (x, y) = b.split_at_mut(4000);
         x[1000..2460].swap_with_slice(&mut y[..1460]);
         assert_ne!(c, check64(&[&b]), "two segments changed places");
-        // a frame's parts are told apart from the same bytes cut elsewhere
-        assert_ne!(check64(&[&a[..20], &a[20..]]), check64(&[&a[..24], &a[24..]]));
+        // the sender seals a frame as one piece and the receiver checks it in several: the same bytes, the same check
+        for cuts in [&[20usize][..], &[24], &[1, 2, 3], &[31, 32, 33], &[20, 7000], &[4000, 4001, 7999]] {
+            let mut parts: Vec<&[u8]> = Vec::new();
+            let mut at = 0;
+            for &k in cuts {
+                parts.push(&a[at..k]);
+                at = k;
+            }
+            parts.push(&a[at..]);
+            assert_eq!(c, check64(&parts), "cut at {cuts:?}");
+        }
     }
 
     /// Protocol 14 end to end over a local socket: a request and its reply pass their checks; a request with one byte

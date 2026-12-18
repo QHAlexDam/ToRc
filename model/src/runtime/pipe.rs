@@ -900,7 +900,7 @@ impl Conn {
     }
 
     /// The check of the next frame this end sends, over its parts (for a frame written in pieces).
-    fn check_next(&mut self, parts: &[&[u8]]) -> u64 {
+    pub(crate) fn check_next(&mut self, parts: &[&[u8]]) -> u64 {
         let n = self.sent.to_le_bytes();
         self.sent += 1;
         let mut all = Vec::with_capacity(parts.len() + 1);
@@ -1021,13 +1021,13 @@ pub fn request(s: usize, pos0: u32, tokens: &[u32], want: u32, res: &[f32]) -> F
 }
 
 /// f32s viewed as their bytes.
-fn f32_bytes(v: &[f32]) -> &[u8] {
+pub(crate) fn f32_bytes(v: &[f32]) -> &[u8] {
     // SAFETY: f32 has no padding, u8 has no alignment, and the byte slice covers exactly the f32s and borrows them
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
 /// f32s viewed as their bytes, to read into.
-fn f32_bytes_mut(v: &mut [f32]) -> &mut [u8] {
+pub(crate) fn f32_bytes_mut(v: &mut [f32]) -> &mut [u8] {
     // SAFETY: as f32_bytes, and every bit pattern is a valid f32, so any bytes written leave valid values
     unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, std::mem::size_of_val(v)) }
 }
@@ -2117,5 +2117,102 @@ mod settings_tests {
             }
         }
         assert!((0..40_000).all(|_| next_mark_id() != 0));
+    }
+
+    /// A worker whose whole state is one number: a request with tokens sets it to its first token and answers with
+    /// it; OP_SAVE and OP_LOAD keep and restore it through a MarkStore, as the qwen engine's worker does.
+    struct Marks {
+        cur: u32,
+        marks: MarkStore<Vec<u32>>,
+    }
+
+    impl Worker for Marks {
+        fn n_ctx(&self) -> usize {
+            4096
+        }
+        fn res_len(&self, _l0: usize, _n: usize) -> usize {
+            0
+        }
+        fn clear_states(&mut self) {
+            self.cur = 0;
+        }
+        fn clear_marks(&mut self) {
+            self.marks = MarkStore::default();
+        }
+        fn worker_mark(&mut self, _op: u32, _key: u64, _l0: usize, _npos: usize) -> Result<bool> {
+            Ok(false)
+        }
+        fn head_rows(&self, _xq: kernels::Q8s, _r0: usize, _r1: usize) -> Result<Vec<f32>> {
+            Ok(Vec::new())
+        }
+        fn hc_back(
+            &mut self,
+            tokens: &[u32],
+            _pos0: u32,
+            _l0: usize,
+            _res: Vec<f32>,
+            want: u32,
+            _early: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+        ) -> Result<Vec<f32>> {
+            if tokens.is_empty() && want & OP_SAVE != 0 {
+                self.marks.keep(want, vec![self.cur]);
+            } else if tokens.is_empty() && want & OP_LOAD != 0 {
+                let st = self.marks.take(want)?;
+                self.cur = st[0];
+                self.marks.give_back(want, st);
+            } else if let Some(&t) = tokens.first() {
+                self.cur = t;
+                return Ok(vec![t as f32]);
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    /// The resume path end to end over a local socket. A save whose answer the main machine never read (the
+    /// connection dropped) has still happened on the worker; on a resuming connection the main machine can go back to
+    /// the mark before it, or to it; a third save pushes the first out; a connection that does not resume starts with
+    /// no marks; and a worker that hung up on a damaged frame serves the next connection.
+    #[test]
+    fn a_lost_save_answer_resumes_at_the_same_point() {
+        let _ = IDENT.set((0x1234_5678_9abc_def0, 4096, 7));
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let a = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let _ = serve_on(&mut Marks { cur: 0, marks: MarkStore::default() }, l);
+        });
+        let set = |s: &mut Conn, v: u32| {
+            s.send(request(1, 0, &[v], 1, &[])).unwrap();
+            let mut o = [0.0f32];
+            recv(s, &mut o).map(|_| o[0] as u32)
+        };
+        let op = |s: &mut Conn, op: u32, id: u32| {
+            s.send(request(1, 0, &[], op | mark_bits(2, id), &[])).unwrap();
+            recv(s, &mut [])
+        };
+        let mut s = connect(&a, false, 0).unwrap();
+        assert_eq!(set(&mut s, 11).unwrap(), 11);
+        op(&mut s, OP_SAVE, 1).unwrap();
+        assert_eq!(set(&mut s, 22).unwrap(), 22);
+        // the save of 22 goes out, and the connection drops before its answer is read
+        s.send(request(1, 0, &[], OP_SAVE | mark_bits(2, 2), &[])).unwrap();
+        let _ = s.shutdown(std::net::Shutdown::Both);
+        drop(s);
+        let mut s = connect(&a, true, 0).unwrap();
+        assert_eq!(set(&mut s, 33).unwrap(), 33);
+        op(&mut s, OP_LOAD, 1).expect("the mark before the lost answer");
+        assert_eq!(set(&mut s, 0).unwrap(), 0);
+        op(&mut s, OP_LOAD, 2).expect("the mark whose answer was lost");
+        op(&mut s, OP_SAVE, 3).unwrap();
+        assert!(op(&mut s, OP_LOAD, 1).is_err(), "a slot keeps two marks");
+        // the worker hung up on that refused load; a damaged request is refused the same way, and the next connection
+        // is served
+        let mut s = connect(&a, true, 0).unwrap();
+        op(&mut s, OP_LOAD, 3).expect("the newest mark");
+        let mut rq = s.seal(request(1, 0, &[44], 1, &[]));
+        rq[22] ^= 0x10;
+        s.write_all(&rq).unwrap();
+        assert!(recv(&mut s, &mut [0.0f32]).is_err(), "a damaged request is not answered");
+        let mut s = connect(&a, false, 0).unwrap();
+        assert!(op(&mut s, OP_LOAD, 3).is_err(), "a connection that does not resume starts with no marks");
     }
 }

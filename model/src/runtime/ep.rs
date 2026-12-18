@@ -7,12 +7,14 @@
 //! This is for prompt blocks only (TORC_EP_MIN_N tokens, 32 by default): a single token's pass pays the round trip at
 //! every layer.
 //!
-//! Set TORC_EP=host:port on the main machine. A request is "TEP2", layer, group, hc, n, nb and dm, then every token's
+//! Set TORC_EP=host:port on the main machine. A request is "TEP3", layer, group, hc, n, nb and dm, then every token's
 //! input as Q8 (n x nb blocks of the K-quants' array, then n x nb of the 32-groups), then the jobs: a count, and for
 //! each job its expert, token count and tokens. The reply is the pair count, then each pair's row (dm f32), with the
-//! jobs in order and the tokens in order.
+//! jobs in order and the tokens in order. Each request and reply ends with the two-machine pipeline's numbered check
+//! (pipe::Conn), so rows the link changed or misplaced are refused rather than summed.
 
 use crate::moe::{EJob, mats_of, run_ejobs};
+use crate::pipe::Conn;
 use crate::weights::Weights;
 use format::{Result, err};
 use kernels::{Q8, Q8s};
@@ -20,7 +22,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Mutex, OnceLock};
 
-const MAGIC: u32 = 0x3250_4554;
+/// "TEP3": the request's magic, moved on from "TEP2" when the check was added, so a mismatched pair refuses
+const MAGIC: u32 = 0x3350_4554;
 
 /// On the main machine, the seconds summed for sending requests and for waiting for replies after the local work (the
 /// TORC_PROF tables print them via stats()).
@@ -38,15 +41,15 @@ pub fn stats() -> (f64, f64) {
 }
 
 /// The connection to the worker (TORC_EP), made on first use.
-pub fn client() -> Option<&'static Mutex<TcpStream>> {
-    static C: OnceLock<Option<Mutex<TcpStream>>> = OnceLock::new();
+pub fn client() -> Option<&'static Mutex<Conn>> {
+    static C: OnceLock<Option<Mutex<Conn>>> = OnceLock::new();
     C.get_or_init(|| {
         let a = crate::switches::get("TORC_EP")?;
         match TcpStream::connect(&a) {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
                 eprintln!("two boxes: worker at {a}");
-                Some(Mutex::new(s))
+                Some(Mutex::new(Conn::new(s)))
             }
             Err(e) => {
                 eprintln!("two boxes: cannot reach {a}: {e}; one box");
@@ -73,7 +76,7 @@ fn u32s(b: &mut Vec<u8>, v: &[u32]) {
 /// Sends a block's jobs (expert, tokens) for a layer, with every token's Q8 input going along.
 #[allow(clippy::too_many_arguments)]
 pub fn send(
-    s: &mut TcpStream,
+    s: &mut Conn,
     layer: u32,
     group: u32,
     hc: bool,
@@ -92,7 +95,7 @@ pub fn send(
 
 #[allow(clippy::too_many_arguments)]
 fn send_inner(
-    s: &mut TcpStream,
+    s: &mut Conn,
     layer: u32,
     group: u32,
     hc: bool,
@@ -103,22 +106,24 @@ fn send_inner(
     xq: Q8s,
     jobs: &[(usize, &[usize])],
 ) -> std::io::Result<()> {
-    let mut b = Vec::with_capacity(64 + jobs.len() * 16);
+    let mut hb = Vec::with_capacity(28);
     // the flags word: bit 0 is hc (qwen4exp's ggml quantisation) and bit 1 GELU experts (gemma4)
-    u32s(&mut b, &[MAGIC, layer, group, hc as u32 | (gelu as u32) << 1, n as u32, nb as u32, dm as u32]);
-    s.write_all(&b)?;
+    u32s(&mut hb, &[MAGIC, layer, group, hc as u32 | (gelu as u32) << 1, n as u32, nb as u32, dm as u32]);
+    s.write_all(&hb)?;
     let (kb, gb) = xq.sub(..n * nb).bytes();
     s.write_all(kb)?;
     s.write_all(gb)?;
-    b.clear();
-    u32s(&mut b, &[jobs.len() as u32]);
+    let mut jb = Vec::with_capacity(4 + jobs.len() * 16);
+    u32s(&mut jb, &[jobs.len() as u32]);
     for (e, toks) in jobs {
-        u32s(&mut b, &[*e as u32, toks.len() as u32]);
+        u32s(&mut jb, &[*e as u32, toks.len() as u32]);
         for &t in toks.iter() {
-            b.extend((t as u32).to_le_bytes());
+            jb.extend((t as u32).to_le_bytes());
         }
     }
-    s.write_all(&b)?;
+    s.write_all(&jb)?;
+    let c = s.check_next(&[&hb, kb, gb, &jb]);
+    s.write_all(&c.to_le_bytes())?;
     s.flush()
 }
 
@@ -129,22 +134,21 @@ fn read_u32(s: &mut TcpStream) -> std::io::Result<u32> {
 }
 
 /// Reads the reply's rows (pairs x dm f32, with the jobs in order).
-pub fn recv(s: &mut TcpStream, pairs: usize, dm: usize, out: &mut [f32]) -> Result<()> {
+pub fn recv(s: &mut Conn, pairs: usize, dm: usize, out: &mut [f32]) -> Result<()> {
     let t = std::time::Instant::now();
     let r = recv_inner(s, pairs, dm, out);
     add(&WAIT_NS, t);
     r
 }
 
-fn recv_inner(s: &mut TcpStream, pairs: usize, dm: usize, out: &mut [f32]) -> Result<()> {
+fn recv_inner(s: &mut Conn, pairs: usize, dm: usize, out: &mut [f32]) -> Result<()> {
     let got = read_u32(s).map_err(|e| format::Error(format!("two boxes: {e}")))? as usize;
-    if got != pairs {
+    if got != pairs || out.len() < pairs * dm {
         return err(format!("two boxes: {got} rows back, {pairs} asked"));
     }
-    // SAFETY: f32 has no invalid bit patterns, and out holds pairs x dm
-    let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, pairs * dm * 4) };
+    let bytes = crate::pipe::f32_bytes_mut(&mut out[..pairs * dm]);
     s.read_exact(bytes).map_err(|e| format::Error(format!("two boxes: {e}")))?;
-    Ok(())
+    s.read_check("the experts' rows", &[&(got as u32).to_le_bytes(), bytes])
 }
 
 /// The worker: serves requests in turn until the main machine hangs up, then takes the next connection.
@@ -153,8 +157,9 @@ pub fn serve(w: &Weights, port: u16) -> Result<()> {
     let l = TcpListener::bind((host.as_str(), port)).map_err(|e| format::Error(format!("serve-ep: {e}")))?;
     eprintln!("two boxes: serving experts on {host}:{port} (no authentication: a trusted link only)");
     for conn in l.incoming() {
-        let Ok(mut s) = conn else { continue };
+        let Ok(s) = conn else { continue };
         let _ = s.set_nodelay(true);
+        let mut s = Conn::new(s);
         eprintln!("two boxes: main box connected");
         loop {
             match serve_one(w, &mut s) {
@@ -176,7 +181,7 @@ const MAX_NB: usize = 1 << 12;
 const MAX_DM: usize = 1 << 16;
 
 /// One request; returns false when the connection closed cleanly.
-fn serve_one(w: &Weights, s: &mut TcpStream) -> Result<bool> {
+fn serve_one(w: &Weights, s: &mut Conn) -> Result<bool> {
     let io = |e: std::io::Error| format::Error(format!("two boxes: {e}"));
     let mut h = [0u8; 28];
     match s.read_exact(&mut h) {
@@ -201,20 +206,27 @@ fn serve_one(w: &Weights, s: &mut TcpStream) -> Result<bool> {
     let (kb, gb) = xm.bytes_mut();
     s.read_exact(kb).map_err(io)?;
     s.read_exact(gb).map_err(io)?;
-    let nj = read_u32(s).map_err(io)? as usize;
+    // the jobs' words, kept as they came for the check
+    let mut jb = Vec::new();
+    let mut word = |s: &mut Conn| -> Result<u32> {
+        let v = read_u32(s).map_err(io)?;
+        jb.extend(v.to_le_bytes());
+        Ok(v)
+    };
+    let nj = word(s)? as usize;
     if nj > n_expert as usize {
         return err("two boxes: bad request");
     }
     let mut jobs: Vec<(u32, Vec<usize>)> = Vec::with_capacity(nj);
     for _ in 0..nj {
-        let e = read_u32(s).map_err(io)?;
-        let k = read_u32(s).map_err(io)? as usize;
+        let e = word(s)?;
+        let k = word(s)? as usize;
         if e >= n_expert || k > n {
             return err("two boxes: bad request");
         }
         let mut toks = Vec::with_capacity(k);
         for _ in 0..k {
-            let t = read_u32(s).map_err(io)? as usize;
+            let t = word(s)? as usize;
             if t >= n {
                 return err("two boxes: bad request");
             }
@@ -222,6 +234,7 @@ fn serve_one(w: &Weights, s: &mut TcpStream) -> Result<bool> {
         }
         jobs.push((e, toks));
     }
+    s.read_check("an expert request", &[&h, kb, gb, &jb])?;
     let pairs: usize = jobs.iter().map(|j| j.1.len()).sum();
     let t_comp = std::time::Instant::now();
     let mut out = vec![0.0f32; pairs * dm];
@@ -239,10 +252,12 @@ fn serve_one(w: &Weights, s: &mut TcpStream) -> Result<bool> {
     }
     let comp = t_comp.elapsed().as_secs_f64();
     let t_w = std::time::Instant::now();
-    s.write_all(&(pairs as u32).to_le_bytes()).map_err(io)?;
-    // SAFETY: the f32 rows viewed as bytes
-    let ob = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 4) };
+    let cnt = (pairs as u32).to_le_bytes();
+    let ob = crate::pipe::f32_bytes(&out);
+    let c = s.check_next(&[&cnt, ob]);
+    s.write_all(&cnt).map_err(io)?;
     s.write_all(ob).map_err(io)?;
+    s.write_all(&c.to_le_bytes()).map_err(io)?;
     s.flush().map_err(io)?;
     // every 48 requests (a block of the 48-layer models): the compute and reply-writing seconds, and the pairs
     static W: std::sync::Mutex<(u32, f64, f64, usize)> = std::sync::Mutex::new((0, 0.0, 0.0, 0));

@@ -453,7 +453,7 @@ impl Model {
             let cl = self.pipe().unwrap();
             cl.lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .write_all(&rq)
+                .send(rq)
                 .map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))
         })();
         if r.is_err() {
@@ -548,7 +548,7 @@ impl Model {
         let rq = crate::pipe::request(self.split(), pos, &[token], want, streams);
         cl.lock()
             .unwrap_or_else(|p| p.into_inner())
-            .write_all(&rq)
+            .send(rq)
             .map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))?;
         self.half_t0 = Some(std::time::Instant::now());
         Ok(())
@@ -578,7 +578,7 @@ impl Model {
             st.read_exact(kb)
                 .and_then(|_| st.read_exact(gb))
                 .map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))?;
-            crate::pipe::read_check(&mut st, "the head's input", &[&lb, kb, gb])?;
+            st.read_check("the head's input", &[&lb, kb, gb])?;
             let tm = std::time::Instant::now();
             let out = self.w.head()?;
             let m = Mat::of(&out);
@@ -917,7 +917,7 @@ impl Model {
                 | if hlog || !logits.is_empty() { crate::pipe::WANT_HIDDEN } else { 0 };
             let rq = crate::pipe::request(s, pos0, tokens, want, &self.px[..n * self.stream_width()]);
             let mut st = cl.lock().unwrap_or_else(|p| p.into_inner());
-            st.write_all(&rq).map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))?;
+            st.send(rq).map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))?;
             if logits.is_empty() && !hlog {
                 return crate::pipe::recv(&mut st, logits);
             }
@@ -1333,7 +1333,7 @@ impl Model {
                 ours += t.elapsed().as_secs_f64();
                 let w = if stream && b == last_b { want | crate::pipe::WANT_STATES } else { want };
                 let rq = crate::pipe::request(s, pos, ch, w, &st[..ch.len() * d]);
-                if tx.send(rq).is_err() {
+                if tx.send(rs.seal(rq)).is_err() {
                     break;
                 }
                 sent = b + 1;
@@ -1367,10 +1367,10 @@ impl Model {
                                 "two boxes (pipeline): a layer state of {k} bytes (out of step with the worker?)"
                             ));
                         }
-                        let at = sb.len();
-                        sb.resize(at + k, 0);
-                        rs.read_exact(&mut sb[at..]).map_err(io)?;
-                        crate::pipe::read_check(&mut rs, "a layer's state", &[&lb, &sb[at..]])?;
+                        // read as it arrives, so a length the link changed is not allocated ahead of the bytes
+                        let part = crate::pipe::read_grown(&mut rs, k).map_err(io)?;
+                        rs.read_check("a layer's state", &[&lb, &part])?;
+                        sb.extend_from_slice(&part);
                     }
                 }
                 lg.resize(if rows { last.len() * nv } else { 0 }, 0.0);
@@ -1444,7 +1444,7 @@ impl Model {
             );
             let mut st = cl.lock().unwrap_or_else(|p| p.into_inner());
             let t0 = std::time::Instant::now();
-            st.write_all(&rq).map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))?;
+            st.send(rq).map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))?;
             let k = if want == 2 {
                 logits.len()
             } else if want == 1 {
@@ -1486,7 +1486,7 @@ impl Model {
     }
 
     /// The pipeline worker, unless its layers were pulled back here.
-    fn pipe(&self) -> Option<&'static std::sync::Mutex<std::net::TcpStream>> {
+    fn pipe(&self) -> Option<&'static std::sync::Mutex<crate::pipe::Conn>> {
         if self.pipe_off { None } else { crate::pipe::client() }
     }
 
@@ -1539,7 +1539,7 @@ impl Model {
     /// The worker's states for layers l0..l1 at positions 0..npos (OP_PULL, with the end layer in bits 16..), as bytes.
     fn pull_range(
         &self,
-        cl: &std::sync::Mutex<std::net::TcpStream>,
+        cl: &std::sync::Mutex<crate::pipe::Conn>,
         l0: usize,
         l1: usize,
         npos: usize,
@@ -1547,7 +1547,7 @@ impl Model {
         let end = if l1 == self.layers.len() { 0 } else { (l1 as u32) << 16 };
         let mut st = cl.lock().unwrap_or_else(|p| p.into_inner());
         // the position count rides in pos0
-        st.write_all(&crate::pipe::request(l0, npos as u32, &[], crate::pipe::OP_PULL | end, &[]))
+        st.send(crate::pipe::request(l0, npos as u32, &[], crate::pipe::OP_PULL | end, &[]))
             .map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))?;
         let got = crate::pipe::recv_any(&mut st)?;
         Ok(got.iter().flat_map(|f| f.to_le_bytes()).collect())

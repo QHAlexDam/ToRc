@@ -41,9 +41,18 @@
 //! the machine that reads it compares. TCP's own checksum is not enough here: on a USB4 link with checksum offload
 //! (Windows' default for its USB4 network adapter) nothing verifies it, and such a link was measured delivering one
 //! segment's bytes in another's place about once in 70 GB, which changed a prompt block's rows without any error. A
-//! frame that fails the check is an error like a dropped link: the worker hangs up, the main machine's read fails,
-//! and a server reconnects and reads again from its last mark (reconnect_resume). The hello has no check, so that
-//! an older machine still reads it and refuses.
+//! frame that fails the check is an error like a dropped link: the worker hangs up and the main machine's read fails.
+//! torc-server then reconnects (reconnect_resume) and goes on: a prompt from its last checkpoint, a reply from the
+//! prompt's mark, in plain decode. A checkpoint is taken at the start of every piped stretch of TORC_CHECKPOINT_MIN
+//! (512) new tokens or more and every TORC_CHECKPOINT (16384) inside it, so only a short prompt with no checkpoint yet
+//! fails its request (the next request starts from zero); torc-run stops. The hello has no check, so that an older
+//! machine still reads it and refuses.
+//!
+//! Protocol 15: a frame's check also covers its number on its connection, counted by both ends from the hello (Conn),
+//! so a frame delivered in another's place, twice or not at all fails like a changed one. An OP_SAVE / OP_LOAD
+//! carries the mark's id (MARK_ID_SHIFT) and the worker keeps a slot's last two marks: a save whose answer was lost
+//! has still happened there, and the main machine's load names the mark it holds, so the two always go back to the
+//! same point or fail.
 
 use format::{Result, err};
 use std::io::{Read, Write};
@@ -117,7 +126,7 @@ pub fn set_ident(model: &[u8; 32], file_bytes: u64, n_layer: u32, d_model: u32, 
 /// The worker's address and the connection to it (TORC_PIPE): made on first use, and made again by reconnect().
 struct Link {
     addr: String,
-    s: Mutex<TcpStream>,
+    s: Mutex<Conn>,
 }
 
 static LINK: OnceLock<Option<Link>> = OnceLock::new();
@@ -210,12 +219,12 @@ fn keepalive(s: &TcpStream) {
 fn keepalive(_s: &TcpStream) {}
 
 /// A connection to the worker at `a`, with its hello answered. Err((true, ..)) means the worker refused it (another
-/// model, or an older torc-run); Err((false, ..)) means there is no connection.
-fn connect(a: &str, resume: bool, lane: usize) -> std::result::Result<TcpStream, (bool, String)> {
+/// model, or another protocol version); Err((false, ..)) means there is no connection.
+fn connect(a: &str, resume: bool, lane: usize) -> std::result::Result<Conn, (bool, String)> {
     let mut s = TcpStream::connect(a).map_err(|e| (false, format!("cannot reach {a}: {e}")))?;
     let _ = s.set_nodelay(true);
     keepalive(&s);
-    let Some(&(id, ctx, _)) = IDENT.get() else { return Ok(s) };
+    let Some(&(id, ctx, _)) = IDENT.get() else { return Ok(Conn::new(s)) };
     let mut b = Vec::with_capacity(20);
     let word = VERSION | (lane as u32) << LANE_SHIFT | if resume { RESUME } else { 0 };
     for v in [HELLO, word, id as u32, (id >> 32) as u32, ctx] {
@@ -225,8 +234,8 @@ fn connect(a: &str, resume: bool, lane: usize) -> std::result::Result<TcpStream,
         (
             true,
             format!(
-                "the worker at {a} refused this model: {e} (it serves another file, or is an older \
-            torc-run: restart it with this model)"
+                "the worker at {a} refused this model: {e} (it serves another file, or runs another ToRc version: run \
+                 the same version on both machines, with this model; this one speaks pipe protocol {VERSION})"
             ),
         )
     };
@@ -253,6 +262,8 @@ fn connect(a: &str, resume: bool, lane: usize) -> std::result::Result<TcpStream,
     if wctx < ctx {
         eprintln!("two boxes (pipeline): the worker's context is {wctx}, ours {ctx}: longer chats will fail there");
     }
+    // the frames are counted from here (Conn): the hello and its answer are not
+    let mut s = Conn::new(s);
     if crate::switches::on("TORC_PIPE_TUNED") {
         let v = pair_values();
         if v != [NONE; 3] {
@@ -277,16 +288,16 @@ fn show_pair(v: [u32; 3]) -> String {
     format!("guided {}, pinned {}, reply threads {}", f(v[0]), f(v[1]), f(v[2]))
 }
 
-fn send_pair_on(s: &mut TcpStream, v: [u32; 3]) -> std::io::Result<()> {
+fn send_pair_on(s: &mut Conn, v: [u32; 3]) -> std::io::Result<()> {
     let mut b = Vec::with_capacity(20);
     for x in [SETOP, v[0], v[1], v[2], 0] {
         b.extend(x.to_le_bytes());
     }
-    s.write_all(&seal(b))?;
+    s.send(Frame::new(b))?;
     let (us, k) = (read_u32(s)?, read_u32(s)?);
     let mut r = [0u8; 4];
     s.read_exact(&mut r)?;
-    read_check(s, "the worker's answer", &[&us.to_le_bytes(), &k.to_le_bytes(), &r])
+    s.read_check("the worker's answer", &[&us.to_le_bytes(), &k.to_le_bytes(), &r])
         .map_err(|e| std::io::Error::other(e.0))?;
     if k != 1 || f32::from_le_bytes(r) != 1.0 {
         // what came back instead, to tell a refusal from a stream out of step
@@ -310,7 +321,7 @@ pub fn send_pair(v: [u32; 3]) -> Result<bool> {
 /// The connection to the worker (TORC_PIPE), made on first use. A worker that refuses the hello stops the process,
 /// because half a model run against another file's other half gives garbage, and one machine may not hold the whole
 /// model.
-pub fn client() -> Option<&'static Mutex<TcpStream>> {
+pub fn client() -> Option<&'static Mutex<Conn>> {
     let first = LINK
         .get_or_init(|| {
             let a = crate::switches::get("TORC_PIPE")?;
@@ -679,7 +690,7 @@ pub fn next_mark_id() -> u32 {
 pub fn control(split: usize, op: u32) -> Result<()> {
     let Some(cl) = client() else { return Ok(()) };
     let mut s = cl.lock().unwrap_or_else(|p| p.into_inner());
-    s.write_all(&request(split, 0, &[], op, &[])).map_err(io)?;
+    s.send(request(split, 0, &[], op, &[])).map_err(io)?;
     recv(&mut s, &mut [])
 }
 
@@ -716,13 +727,13 @@ pub fn last_us() -> u32 {
 pub fn control_later(split: usize, op: u32) -> Result<()> {
     let Some(cl) = client() else { return Ok(()) };
     let mut s = cl.lock().unwrap_or_else(|p| p.into_inner());
-    s.write_all(&request(split, 0, &[], op, &[])).map_err(io)?;
+    s.send(request(split, 0, &[], op, &[])).map_err(io)?;
     LATER.with(|l| l.set(l.get() + 1));
     Ok(())
 }
 
 /// Reads the empty replies control_later left on this lane, oldest first.
-fn drain(s: &mut TcpStream) -> Result<()> {
+fn drain(s: &mut Conn) -> Result<()> {
     for _ in 0..LATER.with(|l| l.replace(0)) {
         let us = read_u32(s).map_err(io)?;
         WORKER_US.fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);
@@ -731,7 +742,7 @@ fn drain(s: &mut TcpStream) -> Result<()> {
         if k != 0 {
             return err(format!("two boxes (pipeline): {k} values where an empty reply was due"));
         }
-        read_check(s, "a reply", &[&us.to_le_bytes(), &k.to_le_bytes()])?;
+        s.read_check("a reply", &[&us.to_le_bytes(), &k.to_le_bytes()])?;
     }
     Ok(())
 }
@@ -752,7 +763,7 @@ pub fn mark_op(split: usize, op: u32, key: u64, npos: usize) -> Result<bool> {
     for v in [KEYOP, split as u32 | op << 16, key as u32, (key >> 32) as u32, npos as u32] {
         b.extend(v.to_le_bytes());
     }
-    s.write_all(&seal(b)).map_err(io)?;
+    s.send(Frame::new(b)).map_err(io)?;
     let mut r = [0.0f32];
     recv(&mut s, &mut r)?;
     Ok(r[0] == 1.0)
@@ -770,7 +781,7 @@ pub fn head_split(xq: kernels::Q8s, r0: usize, r1: usize, out: &mut [f32], local
     }
     b.extend_from_slice(kb);
     b.extend_from_slice(gb);
-    s.write_all(&seal(b)).map_err(io)?;
+    s.send(Frame::new(b)).map_err(io)?;
     local();
     recv(&mut s, &mut out[..r1 - r0])
 }
@@ -866,28 +877,121 @@ static DAMAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 fn damaged(what: &str, bytes: usize) -> format::Error {
     let n = DAMAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let e = format!(
-        "two boxes (pipeline): {what} of {bytes} bytes arrived damaged (the link changed it on the way; number {n} since \
-         this start)"
+        "two boxes (pipeline): {what} of {bytes} bytes arrived damaged or out of turn (the link changed or misplaced it \
+         on the way; number {n} since this start)"
     );
     eprintln!("{e}");
     format::Error(e)
 }
 
-/// Appends a frame's check to it.
-fn seal(mut b: Vec<u8>) -> Vec<u8> {
-    let c = check64(&[&b]);
-    b.extend(c.to_le_bytes());
-    b
+/// One end of a connection between the two machines, with the frames it has sent and read since its hello. Protocol
+/// 15: a frame's check also covers its number on the connection (sent first, then 1, 2, ..., each way on its own), so
+/// a frame the link delivers in another's place, twice or not at all fails its check like a changed byte. The number
+/// is not sent: both ends count. The hello and its answer are not counted.
+pub struct Conn {
+    s: TcpStream,
+    sent: u64,
+    read: u64,
 }
 
-/// Reads the check that ends a frame and compares it with the frame's parts as they were read.
-pub fn read_check(s: &mut TcpStream, what: &str, parts: &[&[u8]]) -> Result<()> {
-    let mut c = [0u8; 8];
-    s.read_exact(&mut c).map_err(io)?;
-    if u64::from_le_bytes(c) != check64(parts) {
-        return Err(damaged(what, parts.iter().map(|p| p.len()).sum()));
+impl Conn {
+    pub fn new(s: TcpStream) -> Self {
+        Conn { s, sent: 0, read: 0 }
     }
-    Ok(())
+
+    /// The check of the next frame this end sends, over its parts (for a frame written in pieces).
+    fn check_next(&mut self, parts: &[&[u8]]) -> u64 {
+        let n = self.sent.to_le_bytes();
+        self.sent += 1;
+        let mut all = Vec::with_capacity(parts.len() + 1);
+        all.push(&n[..]);
+        all.extend_from_slice(parts);
+        check64(&all)
+    }
+
+    /// A frame's bytes with its check appended, as the next frame this end sends. The bytes must go out in the order
+    /// they were sealed (a writer thread may send them).
+    pub fn seal(&mut self, f: Frame) -> Vec<u8> {
+        let mut b = f.b;
+        let c = self.check_next(&[&b]);
+        b.extend(c.to_le_bytes());
+        if let Some(head) = f.rows_at {
+            test_damage(&mut b, head);
+        }
+        b
+    }
+
+    /// Seals a frame and writes it.
+    pub fn send(&mut self, f: Frame) -> std::io::Result<()> {
+        let b = self.seal(f);
+        self.s.write_all(&b)
+    }
+
+    /// Reads the check that ends a frame and compares it with the frame's parts as they were read, under the number
+    /// this frame should have.
+    pub fn read_check(&mut self, what: &str, parts: &[&[u8]]) -> Result<()> {
+        let mut c = [0u8; 8];
+        self.s.read_exact(&mut c).map_err(io)?;
+        let n = self.read.to_le_bytes();
+        self.read += 1;
+        let mut all = Vec::with_capacity(parts.len() + 1);
+        all.push(&n[..]);
+        all.extend_from_slice(parts);
+        if u64::from_le_bytes(c) != check64(&all) {
+            return Err(damaged(what, parts.iter().map(|p| p.len()).sum()));
+        }
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for Conn {
+    type Target = TcpStream;
+    fn deref(&self) -> &TcpStream {
+        &self.s
+    }
+}
+
+impl std::ops::DerefMut for Conn {
+    fn deref_mut(&mut self) -> &mut TcpStream {
+        &mut self.s
+    }
+}
+
+/// A frame's bytes before its check (Conn::seal), and where its rows start if it carries rows (for TORC_PIPE_DAMAGE).
+pub struct Frame {
+    b: Vec<u8>,
+    rows_at: Option<usize>,
+}
+
+impl Frame {
+    fn new(b: Vec<u8>) -> Self {
+        Frame { b, rows_at: None }
+    }
+}
+
+/// Reads exactly `n` bytes into a new buffer, growing it as the bytes arrive (64 MB at a time), so a length word the
+/// link changed cannot make this machine allocate more than it has been sent.
+pub fn read_grown(s: &mut TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
+    const STEP: usize = 64 << 20;
+    let mut b = Vec::with_capacity(n.min(STEP));
+    while b.len() < n {
+        let at = b.len();
+        b.resize(at + (n - at).min(STEP), 0);
+        s.read_exact(&mut b[at..])?;
+    }
+    Ok(b)
+}
+
+/// read_grown for `n` f32s.
+fn read_grown_f32(s: &mut TcpStream, n: usize) -> std::io::Result<Vec<f32>> {
+    const STEP: usize = 16 << 20;
+    let mut v = Vec::with_capacity(n.min(STEP));
+    while v.len() < n {
+        let at = v.len();
+        v.resize(at + (n - at).min(STEP), 0.0);
+        s.read_exact(f32_bytes_mut(&mut v[at..]))?;
+    }
+    Ok(v)
 }
 
 /// TORC_PIPE_DAMAGE=N (a test switch): this process changes one byte of the Nth frame of rows it sends (a main
@@ -903,8 +1007,8 @@ fn test_damage(b: &mut [u8], head: usize) {
     }
 }
 
-/// A request's bytes.
-pub fn request(s: usize, pos0: u32, tokens: &[u32], want: u32, res: &[f32]) -> Vec<u8> {
+/// A request (Conn::send, or Conn::seal for a writer thread).
+pub fn request(s: usize, pos0: u32, tokens: &[u32], want: u32, res: &[f32]) -> Frame {
     let mut b = Vec::with_capacity(28 + tokens.len() * 4 + res.len() * 4);
     for v in [MAGIC, s as u32, pos0, tokens.len() as u32, want] {
         b.extend(v.to_le_bytes());
@@ -912,13 +1016,20 @@ pub fn request(s: usize, pos0: u32, tokens: &[u32], want: u32, res: &[f32]) -> V
     for t in tokens {
         b.extend(t.to_le_bytes());
     }
-    // SAFETY: the f32s viewed as bytes
-    b.extend_from_slice(unsafe { std::slice::from_raw_parts(res.as_ptr() as *const u8, res.len() * 4) });
-    let mut b = seal(b);
-    if !res.is_empty() {
-        test_damage(&mut b, 20 + tokens.len() * 4);
-    }
-    b
+    b.extend_from_slice(f32_bytes(res));
+    Frame { b, rows_at: (!res.is_empty()).then_some(20 + tokens.len() * 4) }
+}
+
+/// f32s viewed as their bytes.
+fn f32_bytes(v: &[f32]) -> &[u8] {
+    // SAFETY: f32 has no padding, u8 has no alignment, and the byte slice covers exactly the f32s and borrows them
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+/// f32s viewed as their bytes, to read into.
+fn f32_bytes_mut(v: &mut [f32]) -> &mut [u8] {
+    // SAFETY: as f32_bytes, and every bit pattern is a valid f32, so any bytes written leave valid values
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, std::mem::size_of_val(v)) }
 }
 
 fn io(e: std::io::Error) -> format::Error {
@@ -932,7 +1043,7 @@ fn read_u32(s: &mut TcpStream) -> std::io::Result<u32> {
 }
 
 /// Reads a reply's logits into `out` (which must be exactly its length).
-pub fn recv(s: &mut TcpStream, out: &mut [f32]) -> Result<()> {
+pub fn recv(s: &mut Conn, out: &mut [f32]) -> Result<()> {
     drain(s)?;
     let us = read_u32(s).map_err(io)?;
     LAST_US.with(|l| l.set(us));
@@ -942,19 +1053,18 @@ pub fn recv(s: &mut TcpStream, out: &mut [f32]) -> Result<()> {
     if k != out.len() {
         return err(format!("two boxes (pipeline): {k} logits back, {} asked", out.len()));
     }
-    // SAFETY: f32 has no invalid bit patterns
-    let b = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, k * 4) };
+    let b = f32_bytes_mut(out);
     s.read_exact(b).map_err(io)?;
-    read_check(s, "a reply", &[&us.to_le_bytes(), &(k as u32).to_le_bytes(), b])
+    s.read_check("a reply", &[&us.to_le_bytes(), &(k as u32).to_le_bytes(), b])
 }
 
 /// The most f32s a reply that gives its own length (recv_any) may claim. A whole-context state pull is well under it
-/// (Flash Next's worker half at 139k positions is about 1 GB), and a misaligned stream's garbage word is not allocated
-/// (one bad u32 could otherwise ask for up to 16 GB).
+/// (Flash Next's worker half at 139k positions is about 1 GB). The reply is read as it arrives (read_grown), so a
+/// length the link changed is not allocated ahead of the bytes; its check then fails.
 const ANY_MAX: usize = 1 << 30;
 
 /// A reply of whatever length it says (a state pull, see Model::pull_range), up to ANY_MAX values.
-pub fn recv_any(s: &mut TcpStream) -> Result<Vec<f32>> {
+pub fn recv_any(s: &mut Conn) -> Result<Vec<f32>> {
     drain(s)?;
     let us = read_u32(s).map_err(io)?;
     WORKER_US.fetch_add(us as u64, std::sync::atomic::Ordering::Relaxed);
@@ -962,17 +1072,14 @@ pub fn recv_any(s: &mut TcpStream) -> Result<Vec<f32>> {
     if k > ANY_MAX {
         return err(format!("two boxes (pipeline): a reply of {k} values (out of step with the worker?)"));
     }
-    let mut out = vec![0.0f32; k];
-    // SAFETY: f32 has no invalid bit patterns
-    let b = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, k * 4) };
-    s.read_exact(b).map_err(io)?;
-    read_check(s, "a reply", &[&us.to_le_bytes(), &(k as u32).to_le_bytes(), b])?;
+    let out = read_grown_f32(s, k).map_err(io)?;
+    s.read_check("a reply", &[&us.to_le_bytes(), &(k as u32).to_le_bytes(), f32_bytes(&out)])?;
     Ok(out)
 }
 
 /// A reply that also carries the out-normed hidden rows after the logits (want | WANT_HIDDEN): the logits go into `out`
 /// and the rest into `hidden` (whose length the caller sets).
-pub fn recv_with_hidden(s: &mut TcpStream, out: &mut [f32], hidden: &mut [f32]) -> Result<()> {
+pub fn recv_with_hidden(s: &mut Conn, out: &mut [f32], hidden: &mut [f32]) -> Result<()> {
     let t0 = std::time::Instant::now();
     drain(s)?;
     let us = read_u32(s).map_err(io)?;
@@ -984,13 +1091,10 @@ pub fn recv_with_hidden(s: &mut TcpStream, out: &mut [f32], hidden: &mut [f32]) 
     if k != out.len() + hidden.len() {
         return err(format!("two boxes (pipeline): {k} floats back, {} asked", out.len() + hidden.len()));
     }
-    // SAFETY: f32 has no invalid bit patterns
-    let ob = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
-    // SAFETY: as above
-    let hb = unsafe { std::slice::from_raw_parts_mut(hidden.as_mut_ptr() as *mut u8, hidden.len() * 4) };
+    let (ob, hb) = (f32_bytes_mut(out), f32_bytes_mut(hidden));
     s.read_exact(ob).map_err(io)?;
     s.read_exact(hb).map_err(io)?;
-    read_check(s, "a reply", &[&us.to_le_bytes(), &(k as u32).to_le_bytes(), ob, hb])
+    s.read_check("a reply", &[&us.to_le_bytes(), &(k as u32).to_le_bytes(), ob, hb])
 }
 
 /// In `want`: also send the out-normed hidden rows after the logits (the main machine's MTP block drafts from them).
@@ -1281,7 +1385,7 @@ fn serve_on<M: Worker>(m: &mut M, l: TcpListener) -> Result<()> {
 /// the worker's turn first, with this connection's lane's sequence in the model.
 fn serve_conn<M: Worker>(
     mut m: Mp<M>,
-    mut s: TcpStream,
+    s: TcpStream,
     own: (bool, bool),
     npu: bool,
     machine: u64,
@@ -1290,6 +1394,8 @@ fn serve_conn<M: Worker>(
     {
         let _ = s.set_nodelay(true);
         keepalive(&s);
+        // the frames after the hello are counted (Conn)
+        let mut s = Conn::new(s);
         eprintln!("two boxes (pipeline): main box connected");
         // a new run starts clean, unless the hello says the main machine is resuming (RESUME); this is cleared at the
         // first message
@@ -1325,14 +1431,21 @@ fn serve_conn<M: Worker>(
         // protocol 12: this connection's lane, from its hello, and its hold on that lane (Lanes::claim)
         let mut lane = 0usize;
         let mut _claim: Option<LaneClaim> = None;
+        // once a request's first bytes are in, the rest must follow within TORC_PIPE_TIMEOUT seconds (default 90, 0 =
+        // no limit), so a length the link changed cannot hold the worker, and its lane's turn, for bytes that never
+        // come. Between requests the link may stay quiet as long as the main machine likes (a chat's pause)
+        let wait = crate::switches::num::<u64>("TORC_PIPE_TIMEOUT").unwrap_or(90);
+        let body_wait = (wait > 0).then(|| std::time::Duration::from_secs(wait));
         loop {
             let mut h = [0u8; 20];
+            if !first {
+                let _ = s.set_read_timeout(None);
+            }
             match s.read_exact(&mut h) {
-                Ok(()) if first => {
+                Ok(()) => {
                     first = false;
-                    let _ = s.set_read_timeout(None);
+                    let _ = s.set_read_timeout(body_wait);
                 }
-                Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(e) => {
                     eprintln!("two boxes (pipeline): {e}");
@@ -1395,13 +1508,16 @@ fn serve_conn<M: Worker>(
                 }
                 let _ = s.write_all(&b).and_then(|_| s.flush());
                 if !ok {
-                    eprintln!("two boxes (pipeline): the main box runs another model (or protocol {}): refused", g(1));
+                    eprintln!(
+                        "two boxes (pipeline): the main box runs another model or protocol ({}, ours {VERSION}): refused",
+                        g(1) & VERSION_MASK
+                    );
                     break;
                 }
                 eprintln!("two boxes (pipeline): main box runs this model (context {ctx}, ours {nctx})");
                 continue;
             }
-            if (g(0) == KEYOP || g(0) == SETOP) && read_check(&mut s, "a request", &[&h]).is_err() {
+            if (g(0) == KEYOP || g(0) == SETOP) && s.read_check("a request", &[&h]).is_err() {
                 break;
             }
             if g(0) == KEYOP {
@@ -1419,7 +1535,7 @@ fn serve_conn<M: Worker>(
                 b.extend(((t.elapsed().as_secs_f64() * 1e6) as u32).to_le_bytes());
                 b.extend(1u32.to_le_bytes());
                 b.extend((ok as u32 as f32).to_le_bytes());
-                if let Err(e) = s.write_all(&seal(b)).and_then(|_| s.flush()) {
+                if let Err(e) = s.send(Frame::new(b)).and_then(|_| s.flush()) {
                     eprintln!("two boxes (pipeline): {e}");
                     break;
                 }
@@ -1434,7 +1550,7 @@ fn serve_conn<M: Worker>(
                 b.extend(0u32.to_le_bytes());
                 b.extend(1u32.to_le_bytes());
                 b.extend(1.0f32.to_le_bytes());
-                if let Err(e) = s.write_all(&seal(b)).and_then(|_| s.flush()) {
+                if let Err(e) = s.send(Frame::new(b)).and_then(|_| s.flush()) {
                     eprintln!("two boxes (pipeline): {e}");
                     break;
                 }
@@ -1454,7 +1570,7 @@ fn serve_conn<M: Worker>(
                     eprintln!("two boxes (pipeline): {e}");
                     break;
                 }
-                if read_check(&mut s, "a request", &[&h, kb, gb]).is_err() {
+                if s.read_check("a request", &[&h, kb, gb]).is_err() {
                     break;
                 }
                 let y = match m.head_rows(xq.view(), r0, r1) {
@@ -1467,9 +1583,8 @@ fn serve_conn<M: Worker>(
                 let mut b = Vec::with_capacity(8 + y.len() * 4);
                 b.extend(((t.elapsed().as_secs_f64() * 1e6) as u32).to_le_bytes());
                 b.extend((y.len() as u32).to_le_bytes());
-                // SAFETY: the f32s viewed as bytes
-                b.extend_from_slice(unsafe { std::slice::from_raw_parts(y.as_ptr() as *const u8, y.len() * 4) });
-                let b = seal(b);
+                b.extend_from_slice(f32_bytes(&y));
+                let b = s.seal(Frame::new(b));
                 if b.len() > REPLY_IN_TURN {
                     drop(turn);
                 }
@@ -1506,7 +1621,7 @@ fn serve_conn<M: Worker>(
             }
             // a request the link changed is not run: the connection ends, and the main machine reads again from its
             // last mark on a new one (its read of this request's reply fails)
-            if read_check(&mut s, "a request", &[&h, &tb, rb]).is_err() {
+            if s.read_check("a request", &[&h, &tb, rb]).is_err() {
                 break;
             }
             let tokens: Vec<u32> = tb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -1596,7 +1711,7 @@ fn serve_conn<M: Worker>(
                             let mut f = Vec::with_capacity(12 + b.len());
                             f.extend((b.len() as u32).to_le_bytes());
                             f.extend_from_slice(b);
-                            tx.send(seal(f)).map_err(|_| std::io::Error::other("the state frames' writer stopped"))
+                            tx.send(s.seal(Frame::new(f))).map_err(|_| std::io::Error::other("the state frames' writer stopped"))
                         };
                         m.hc_back(&tokens, pos0, l0, res, want, &mut early)
                     };
@@ -1611,7 +1726,8 @@ fn serve_conn<M: Worker>(
                     let len = (b.len() as u32).to_le_bytes();
                     s.write_all(&len)?;
                     s.write_all(b)?;
-                    s.write_all(&check64(&[&len, b]).to_le_bytes())?;
+                    let c = s.check_next(&[&len, b]);
+                    s.write_all(&c.to_le_bytes())?;
                     s.flush()
                 };
                 m.hc_back(&tokens, pos0, l0, res, want, &mut early)
@@ -1639,12 +1755,8 @@ fn serve_conn<M: Worker>(
             let mut b = Vec::with_capacity(8 + out.len() * 4);
             b.extend(((dt * 1e6) as u32).to_le_bytes());
             b.extend((out.len() as u32).to_le_bytes());
-            // SAFETY: the f32s viewed as bytes
-            b.extend_from_slice(unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 4) });
-            let mut b = seal(b);
-            if !out.is_empty() {
-                test_damage(&mut b, 8);
-            }
+            b.extend_from_slice(f32_bytes(&out));
+            let b = s.seal(Frame { b, rows_at: (!out.is_empty()).then_some(8) });
             // a reply too big for the socket's buffers could block until the main machine reads it, which it may
             // do only after a turn of its own (half_step): the turn goes back first. A small one goes out at once,
             // and inside the turn, so the next lane's pass does not start ahead of it and hold it up
@@ -1908,11 +2020,11 @@ mod settings_tests {
         });
         let rows: Vec<f32> = (0..8).map(|i| i as f32 * 0.37 - 1.0).collect();
         let mut s = connect(&a, false, 0).expect("the worker answers the hello");
-        s.write_all(&request(0, 0, &[5, 6], 2, &rows)).unwrap();
+        s.send(request(0, 0, &[5, 6], 2, &rows)).unwrap();
         let mut out = vec![0.0f32; 8];
         recv(&mut s, &mut out).unwrap();
         assert_eq!(out, rows);
-        let mut rq = request(0, 2, &[7, 8], 2, &rows);
+        let mut rq = s.seal(request(0, 2, &[7, 8], 2, &rows));
         rq[40] ^= 0x10;
         s.write_all(&rq).unwrap();
         assert!(recv(&mut s, &mut out).is_err(), "a damaged request must not be answered");
@@ -1922,20 +2034,56 @@ mod settings_tests {
         let a = l.local_addr().unwrap();
         let rows2 = rows.clone();
         std::thread::spawn(move || {
-            let (mut c, _) = l.accept().unwrap();
+            let (c, _) = l.accept().unwrap();
+            let mut c = Conn::new(c);
             let mut b = Vec::new();
             b.extend(7u32.to_le_bytes());
             b.extend(8u32.to_le_bytes());
-            for v in &rows2 {
-                b.extend(v.to_le_bytes());
-            }
-            let mut b = seal(b);
+            b.extend_from_slice(f32_bytes(&rows2));
+            let mut b = c.seal(Frame::new(b));
             b[20] ^= 0x10;
             c.write_all(&b).unwrap();
         });
-        let mut s = TcpStream::connect(a).unwrap();
+        let mut s = Conn::new(TcpStream::connect(a).unwrap());
         let e = recv(&mut s, &mut out).expect_err("a damaged reply is refused");
         assert!(e.0.contains("arrived damaged"), "{}", e.0);
+    }
+
+    /// Protocol 15: frames that each pass their own check are still refused when they arrive out of turn (two in each
+    /// other's place, or one twice), because a frame's check covers its number on the connection.
+    #[test]
+    fn frames_out_of_turn_are_refused() {
+        let reply = |v: f32| {
+            let mut b = Vec::new();
+            b.extend(0u32.to_le_bytes());
+            b.extend(1u32.to_le_bytes());
+            b.extend(v.to_le_bytes());
+            Frame::new(b)
+        };
+        for order in [[0usize, 1], [1, 0], [0, 0]] {
+            let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let a = l.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let (c, _) = l.accept().unwrap();
+                let mut c = Conn::new(c);
+                let f = [c.seal(reply(1.0)), c.seal(reply(2.0))];
+                for i in order {
+                    c.write_all(&f[i]).unwrap();
+                }
+            });
+            let mut s = Conn::new(TcpStream::connect(a).unwrap());
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                let mut v = [0.0f32];
+                got.push(recv(&mut s, &mut v).ok().map(|_| v[0]));
+            }
+            let want = match order {
+                [0, 1] => [Some(1.0), Some(2.0)],
+                [1, 0] => [None, None],
+                _ => [Some(1.0), None],
+            };
+            assert_eq!(got, want, "frames sent in the order {order:?}");
+        }
     }
 
     /// Protocol 15: a slot keeps its last two marks and a load names one by its id. A save whose answer the main

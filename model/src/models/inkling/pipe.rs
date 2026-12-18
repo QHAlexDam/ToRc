@@ -14,7 +14,6 @@
 use super::inkling::{Carry, Ink};
 use crate::pipe::{self as sp, Worker};
 use format::{Result, err};
-use std::io::Write;
 
 /// The main machine's end: the shared connection (pipe::client) and the split.
 pub struct Pipe {
@@ -50,7 +49,7 @@ impl Pipe {
         self.pending = 0;
     }
 
-    fn drain(&mut self, s: &mut std::net::TcpStream) -> Result<()> {
+    fn drain(&mut self, s: &mut sp::Conn) -> Result<()> {
         while self.pending > 0 {
             sp::recv(s, &mut [])?;
             self.pending -= 1;
@@ -74,7 +73,7 @@ impl Pipe {
         };
         let cl = sp::client().ok_or_else(|| format::Error("two boxes (pipeline): no worker".into()))?;
         let mut s = cl.lock().unwrap_or_else(|p| p.into_inner());
-        s.write_all(&sp::request(self.split, pos0, tokens, want, &res))
+        s.send(sp::request(self.split, pos0, tokens, want, &res))
             .map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))?;
         match logits {
             Some(out) => {
@@ -104,7 +103,7 @@ impl Pipe {
         let cl = sp::client().ok_or_else(|| format::Error("two boxes (pipeline): no worker".into()))?;
         let mut s = cl.lock().unwrap_or_else(|p| p.into_inner());
         self.drain(&mut s)?;
-        s.write_all(&sp::request(self.split, 0, &[], op, &[]))
+        s.send(sp::request(self.split, 0, &[], op, &[]))
             .map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))?;
         sp::recv(&mut s, &mut [])
     }

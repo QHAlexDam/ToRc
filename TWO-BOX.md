@@ -85,6 +85,17 @@ one is refused at the hello). The switch is off until it has been measured on ev
 - A long prompt's checkpoint is taken every 16,384 tokens (`TORC_CHECKPOINT`): each one waits for the pipeline to
   empty, so fewer of them reads faster.
 
+## When the link drops or damages a frame
+
+Every frame the two machines send each other ends with a check over its bytes and its number on the connection (pipe
+protocol 15, ToRc 0.1.17). Windows has a USB4 network adapter check TCP's checksum itself, and a pair of Snapdragon X
+boxes measured one segment's bytes delivered in another's place about once in 70 GB, with no error; the check makes
+that an error like a dropped link. torc-server then connects to the worker again and goes on: a prompt from its last
+checkpoint (taken at the start of every stretch of 512 tokens or more, `TORC_CHECKPOINT_MIN`, then every 16,384), a
+reply from its prompt's mark, without drafts. A short prompt with no checkpoint yet fails its request and the next
+request starts from zero; torc-run stops. The log says so each time ("arrived damaged or out of turn", with a count
+since the start). `TORC_PIPE_DAMAGE=N` changes one byte of the Nth frame of rows a machine sends, to see it happen.
+
 ## Only the worker's half on the worker
 
 The worker reads only its own layers, so it can hold only those: less to copy, and half the disk. Pick the split S

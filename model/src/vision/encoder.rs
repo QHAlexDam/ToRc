@@ -183,6 +183,7 @@ impl Tower {
             // SAFETY: task t writes the row t * 3n .. (t + 1) * 3n and no other task touches those elements
             let qp = SyncPtr::new(&mut qkv);
             pool::par_for(ntok, &|t| {
+                // SAFETY: as above, task t's row
                 let row = unsafe { qp.slice(t * 3 * n, 3 * n) };
                 for (i, &v) in b.qkv_b.iter().enumerate() {
                     row[i] += v;
@@ -264,6 +265,7 @@ impl Tower {
                 let a = (t0 + v) * cols_in;
                 let mut xr = vec![0.0f32; m.cols];
                 xr[..cols_in].copy_from_slice(&src[a..a + cols_in]);
+                // SAFETY: task v owns its vector's nb blocks of both arrays
                 let mut blk = Q8m { k: unsafe { kp.slice(v * nb, nb) }, g: unsafe { gp.slice(v * nb, nb) } };
                 kops::q8k_quantize(&xr, blk.sub(0..nb));
             });
@@ -336,6 +338,7 @@ fn add_bias(rows: &mut [f32], bias: &[f32], width: usize) {
     // SAFETY: a task writes the row t * width .. t * width + width and no other task touches those elements
     let rp = SyncPtr::new(rows);
     pool::par_for(rows.len() / width, &|t| {
+        // SAFETY: as above, task t's row
         let row = unsafe { rp.slice(t * width, width) };
         for (v, &bi) in row.iter_mut().zip(bias) {
             *v += bi;
@@ -351,6 +354,7 @@ fn activate(rows: &mut [f32], bias: &[f32], width: usize, act: fn(f32) -> f32) {
     // SAFETY: a task writes the row t * width .. t * width + width and no other task touches those elements
     let rp = SyncPtr::new(rows);
     pool::par_for(rows.len() / width, &|t| {
+        // SAFETY: as above, task t's row
         let row = unsafe { rp.slice(t * width, width) };
         for (v, &bi) in row.iter_mut().zip(bias) {
             *v = act(*v + bi);
@@ -383,6 +387,7 @@ fn norm_rows(src: &[f32], dst: &mut [f32], n: usize, w: &[f32], b: &[f32], eps: 
         let mean = src.iter().sum::<f32>() / n as f32;
         let var = src.iter().map(|v| (*v - mean) * (*v - mean)).sum::<f32>() / n as f32;
         let inv = 1.0 / (var + eps).sqrt();
+        // SAFETY: task t owns row t of dst (a = t * n)
         let dst = unsafe { dp.slice(a, n) };
         for f in 0..n {
             dst[f] = (src[f] - mean) * inv * w[f] + b[f];
@@ -396,6 +401,7 @@ fn add_res(xs: &mut [f32], y: &[f32], bias: &[f32], n: usize, ntok: usize) {
     let xp = SyncPtr::new(xs);
     pool::par_for(ntok, &|t| {
         let a = t * n;
+        // SAFETY: as above, task t's row
         let xs = unsafe { xp.slice(a, n) };
         for f in 0..n {
             xs[f] += y[a + f] + bias[f];
@@ -461,6 +467,8 @@ fn rope_row(row: &mut [f32], n: usize, d: usize, cs: &[f32], sn: &[f32]) {
 /// fused machines, which is the determinism that matters here: lanes never mix, and the kernels tile in fixed sizes
 /// whatever the CPU. `fused_attention` says which path a machine takes, and the embedding md5 checks pin it down.
 fn attention(qkv: &[f32], att: &mut [f32], n: usize, d: usize, n_head: usize, ntok: usize) {
+    // the tile kernels read qkv and the tasks write att by pointer: their sizes are checked here
+    assert!(n_head * d <= n && qkv.len() >= ntok * 3 * n && att.len() >= ntok * n);
     let scale = 1.0 / (d as f32).sqrt();
     let nqb = ntok.div_ceil(QB);
     let fused = fused_attention();
@@ -495,6 +503,7 @@ fn attention(qkv: &[f32], att: &mut [f32], n: usize, d: usize, n_head: usize, nt
             }
             let rows = &mut sc[s0 * QB..(s0 + KB) * QB];
             if fused {
+                // SAFETY: qt is d * QB, kb KB * d and rows KB * QB (all made so above); fused means the CPU has what the kernel needs
                 unsafe { score_tile(&qt, &kb, rows, d, scale) };
                 for k in 0..kn {
                     let row = &rows[k * QB..k * QB + QB];
@@ -546,6 +555,8 @@ fn attention(qkv: &[f32], att: &mut [f32], n: usize, d: usize, n_head: usize, nt
                     row[t] *= inv[t];
                 }
             }
+            // SAFETY: sc is (ntok + KB) * QB and acc d * QB (made so above), qkv holds ntok rows of 3 n (asserted at the top) with
+            // o + d <= n; fused as for score_tile
             unsafe { value_tile(qkv, &sc, &mut acc, o, n, d, ntok) };
         } else {
             let mut vb = vec![0.0f32; KB * d];
@@ -579,6 +590,7 @@ fn attention(qkv: &[f32], att: &mut [f32], n: usize, d: usize, n_head: usize, nt
             for i in 0..d {
                 out[i] = acc[i * QB + t];
             }
+            // SAFETY: the job owns columns o..o + d of its block's rows
             unsafe { ap.slice((t0 + t) * n + o, d) }.copy_from_slice(&out);
         }
     });

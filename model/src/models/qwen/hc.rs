@@ -1336,6 +1336,7 @@ impl Ngram {
                     // SAFETY: token j owns its key row and its ring row (the positions of a chunk are distinct mod
                     // RING)
                     let k = unsafe { kp.slice(j * d, d) };
+                    // SAFETY: as above, the ring row of token j's position
                     let hist = unsafe { hp.slice(((pos0 + c0 + j) % NG_RING) * d, d) };
                     let vr = &val_r[j * dm..(j + 1) * dm];
                     for s in 0..hc {

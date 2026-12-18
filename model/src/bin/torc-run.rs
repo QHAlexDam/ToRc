@@ -771,7 +771,7 @@ fn main() {
             let acc = (0..d).take_while(|&i| input[1 + i] == tokens[p + 1 + i]).count();
             if let Some(f) = out.as_mut() {
                 let rows = &lg[..(acc + 1) * nv];
-                let bytes = unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), rows.len() * 4) };
+                let bytes = f32_bytes(rows);
                 f.write_all(bytes).unwrap();
             }
             m.commit(acc + 1);
@@ -810,8 +810,7 @@ fn main() {
             let mut last = Vec::new();
             let r = m.prefill_blocks(&tokens, block, !none, &mut |_, lg| {
                 if let Some(f) = out.as_mut() {
-                    // SAFETY: the f32s viewed as bytes
-                    f.write_all(unsafe { std::slice::from_raw_parts(lg.as_ptr().cast::<u8>(), lg.len() * 4) }).unwrap();
+                    f.write_all(f32_bytes(lg)).unwrap();
                 }
                 if lg.len() >= nv {
                     last = lg[lg.len() - nv..].to_vec();
@@ -832,7 +831,7 @@ fn main() {
                 std::process::exit(1);
             }
             if let Some(f) = out.as_mut() {
-                let bytes = unsafe { std::slice::from_raw_parts(lg.as_ptr().cast::<u8>(), lg.len() * 4) };
+                let bytes = f32_bytes(lg);
                 f.write_all(bytes).unwrap();
             }
             if let (Some(f), false) = (rf.as_mut(), none) {
@@ -981,7 +980,7 @@ fn main() {
         }
         if let Some(f) = out.as_mut() {
             // one write per position (little-endian f32s are the platform's own bytes on aarch64 and x86)
-            let bytes = unsafe { std::slice::from_raw_parts(logits.as_ptr().cast::<u8>(), logits.len() * 4) };
+            let bytes = f32_bytes(&logits);
             f.write_all(bytes).unwrap();
         }
     }
@@ -1089,4 +1088,10 @@ fn token_bytes(m: &model::Model, pos: f64) -> [f64; 4] {
         b[0] += (h.n_layer as f64 - n_attn) * 2.0 * (s.n_value_heads * s.ds * s.ds) as f64 * 2.0;
     }
     b
+}
+
+/// f32s viewed as their bytes (the platform's little-endian f32s, as the dump files hold them).
+fn f32_bytes(v: &[f32]) -> &[u8] {
+    // SAFETY: f32 has no padding and u8 no alignment; the byte slice covers exactly the f32s and borrows them
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) }
 }

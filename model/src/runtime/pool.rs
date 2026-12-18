@@ -42,6 +42,7 @@ fn home() -> Home {
     #[cfg(windows)]
     {
         let (mut p, mut s) = (0usize, 0usize);
+        // SAFETY: a Win32 call on this process's pseudo-handle, writing two locals
         unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut p, &mut s) };
         p
     }
@@ -85,18 +86,21 @@ fn fast_cores() -> Option<Vec<Vec<i32>>> {
         }
         const RELATION_PROCESSOR_CORE: u32 = 0;
         let mut len = 0u32;
+        // SAFETY: with a null buffer the call only writes the size it needs into len
         unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
         if len == 0 {
             return None;
         }
         let mut buf = vec![0u64; (len as usize).div_ceil(8)];
         let b = buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: b is buf, at least len bytes (len rounded up to whole u64s); a call that would need more fails instead
         if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, b, &mut len) } == 0 {
             return None;
         }
         // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: Relationship u32 @0, Size u32 @4, then PROCESSOR_RELATIONSHIP: Flags
         // u8 @8, EfficiencyClass u8 @9, GroupCount u16 @30, GroupMask[] @32 (GROUP_AFFINITY: Mask usize, Group u16, 16
         // bytes on 64-bit)
+        // SAFETY: the call wrote len bytes into buf, which holds at least that many
         let bytes = unsafe { std::slice::from_raw_parts(b, len as usize) };
         let mut cores: Vec<(u8, Vec<i32>)> = Vec::new();
         let mut off = 0usize;
@@ -243,6 +247,7 @@ pub fn init(n: usize) -> &'static Pool {
         };
         let own = Some(OwnPool::new(pin.then_some(&cpus[..]), n));
         #[cfg(windows)]
+        // SAFETY: Win32 affinity calls on this thread's and this process's pseudo-handles, with masks of real CPUs
         unsafe {
             if pin {
                 if let Some(m) = mask(cpus[0]) {
@@ -272,6 +277,7 @@ pub fn set_pin(pin: bool) -> bool {
     // every thread sets its own CPUs, so all of them must take part
     let was = set_width(0);
     #[cfg(windows)]
+    // SAFETY: as in init: Win32 affinity calls on pseudo-handles, with masks of real CPUs
     unsafe {
         // unpinned, the process is held to the fastest class's CPUs (as init does); pinned, it has the CPUs it started
         // with, since a thread can only be pinned inside its process's set
@@ -676,6 +682,7 @@ pub fn user_initiated() {
 fn worker(sh: &'static Shared, t: usize, n: usize, cpu: Option<i32>) {
     #[cfg(windows)]
     if let Some(m) = cpu.and_then(mask) {
+        // SAFETY: a Win32 call on this thread's pseudo-handle
         unsafe { SetThreadAffinityMask(GetCurrentThread(), m) };
     }
     #[cfg(target_os = "linux")]

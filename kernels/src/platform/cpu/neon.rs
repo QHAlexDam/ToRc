@@ -324,6 +324,8 @@ pub fn pack_len(nv: usize, nb: usize) -> usize {
 pub fn mmla_pack(x: &[Groups32], nv: usize, out: &mut [Packed]) {
     let nb = x.len() / nv;
     assert!(nv > 0 && x.len() == nv * nb && out.len() >= pack_len(nv, nb));
+    // SAFETY: NEON is baseline on aarch64; the loads read 32 * k..32 * k + 32 (k < 8) of a block's 256-byte qs, and
+    // the local arrays sv and dv
     unsafe {
         for p in 0..nv.div_ceil(2) {
             let (v0, v1) = (2 * p, (2 * p + 1).min(nv - 1));
@@ -2140,6 +2142,8 @@ pub fn pack_q6_len(nv: usize, nb: usize) -> usize {
 pub fn pack_q6(x: &[BlockQ8K], nv: usize, out: &mut [PackedQ6]) {
     let nb = x.len() / nv;
     assert!(nv > 0 && x.len() == nv * nb && out.len() >= pack_q6_len(nv, nb));
+    // SAFETY: NEON is baseline on aarch64; the loads read 16 * g..16 * g + 16 (g < 16) of a block's 256-byte qs, and
+    // the local array dv
     unsafe {
         for p in 0..nv.div_ceil(2) {
             let (v0, v1) = (2 * p, (2 * p + 1).min(nv - 1));
@@ -3429,6 +3433,8 @@ pub fn pack_k_len(nv: usize, nb: usize) -> usize {
 pub fn pack_k(x: &[BlockQ8K], nv: usize, out: &mut [PackedK]) {
     let nb = x.len() / nv;
     assert!(nv > 0 && x.len() == nv * nb && out.len() >= pack_k_len(nv, nb));
+    // SAFETY: NEON is baseline on aarch64; the loads read 16 * g..16 * g + 16 (g < 16) of a block's 256-byte qs, and
+    // the local arrays dv and sv
     unsafe {
         for p in 0..nv.div_ceil(2) {
             let (v0, v1) = (2 * p, (2 * p + 1).min(nv - 1));

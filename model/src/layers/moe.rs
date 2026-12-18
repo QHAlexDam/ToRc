@@ -136,6 +136,8 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
         static Q6: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::arch::is_aarch64_feature_detected!("dotprod"));
         // a laid-out copy of these rows (TORC_KLAY=1) goes through q6_lay_matmul, with the same bits
+        // SAFETY: w is these y.len() rows (sliced, so checked), x the one vector, and y has a slot for each row (one
+        // vector, stride y.len()), as dot_multi_rows asks of klay_matmul
         if ty == 14 && unsafe { klay_matmul(ty, &w[..y.len() * rb], y.len(), x, 1, y.as_mut_ptr(), y.len()) } {
             return;
         }
@@ -160,6 +162,7 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             std::sync::LazyLock::new(|| std::arch::is_aarch64_feature_detected!("dotprod"));
         // a laid-out copy of these rows (TORC_KLAY=1) goes through q45k_lay_matmul, with the same bits
         if (ty == 12 || ty == 13)
+            // SAFETY: as for Q6_K's klay_matmul above
             && unsafe { klay_matmul(ty, &w[..y.len() * rb], y.len(), x, 1, y.as_mut_ptr(), y.len()) }
         {
             return;
@@ -169,6 +172,7 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             return unsafe { kernels::neon::q45k_matmul(ty == 13, w, rb, y.len(), x.k, 1, y.as_mut_ptr(), y.len()) };
         }
         // a laid-out copy of these rows (TORC_KLAY=1) goes through q3k_lay_matmul, with the same bits
+        // SAFETY: as for Q6_K's klay_matmul above
         if ty == 11 && unsafe { klay_matmul(ty, &w[..y.len() * rb], y.len(), x, 1, y.as_mut_ptr(), y.len()) } {
             return;
         }
@@ -183,6 +187,7 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
         // a nibble copy of these rows (repack::iq3_nibbles, iq3xxs_nibbles) goes through iq3s_lay_matmul /
         // iq3xxs_lay_matmul, with the same bits
         if (ty == 21 || ty == 18)
+            // SAFETY: as for Q6_K's klay_matmul above
             && unsafe { klay_matmul(ty, &w[..y.len() * rb], y.len(), x, 1, y.as_mut_ptr(), y.len()) }
         {
             return;
@@ -2977,9 +2982,9 @@ pub fn moe_token_with(
         let nr = ne.div_ceil(16);
         let router = |i: usize| {
             if i == nr {
-                // SAFETY: the last item owns sh_wt
                 let gv = ly.shexp_gate.as_ref().unwrap();
                 let d = if ly.hc { crate::hc::dot_dbl(gv, xn) } else { kops::dot_f32(gv, xn) };
+                // SAFETY: the last item owns sh_wt, and no other item touches it
                 unsafe { sp.slice(0, 1)[0] = crate::ops::sigmoid(d) };
                 return;
             }
@@ -3016,6 +3021,7 @@ pub fn moe_token_with(
                 }
             }
             let e0 = i * 32;
+            // SAFETY: item i owns ex[32 i..32 i + 32], and e0 < ne (i < ne.div_ceil(32))
             for (o, &v) in unsafe { xp.slice(e0, 32.min(ne - e0)) }.iter_mut().zip(&r[e0..]) {
                 *o = (v - mx).exp();
             }

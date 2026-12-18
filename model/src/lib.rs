@@ -138,6 +138,7 @@ pub fn init_threads(n: usize) {
         .start_handler(move |i| {
             #[cfg(windows)]
             if pin {
+                // SAFETY: two Win32 calls on this thread's own pseudo-handle, with no memory passed
                 unsafe {
                     SetThreadAffinityMask(GetCurrentThread(), 1usize << (i % usize::BITS as usize));
                 }

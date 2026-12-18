@@ -48,10 +48,12 @@ pub(crate) fn dot_w16u(w: &[i8], a: &[i8]) -> i32 {
 /// Thirty-two weights against thirty-two activations.
 #[inline(always)]
 pub(crate) fn dot_w32(w: &[i8], a: &[i8]) -> i32 {
-    debug_assert!(w.len() >= 32 && a.len() >= 32);
+    assert!(w.len() >= 32 && a.len() >= 32);
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+    // SAFETY: the kernel reads 32 bytes of each, which w and a hold (asserted); AVX2 is enabled at build time (cfg)
     return unsafe { crate::x86mm::dot_w32(w.as_ptr(), a.as_ptr()) };
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: the kernel reads 32 bytes of each, which w and a hold (asserted); NEON is baseline on aarch64
     return unsafe { crate::neon::dot_w32(w.as_ptr(), a.as_ptr()) };
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"),

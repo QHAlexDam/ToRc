@@ -1079,6 +1079,7 @@ impl Ink {
                 let tau = if swa { 1.0 } else { 1.0 + h.log_alpha * ((pos + 1) as f32 / h.log_floor).max(1.0).ln() };
                 // SAFETY: item t owns token t's rows and its position's rows of the cache
                 let (qt, rt) = unsafe { (qp.slice(t * qd, qd), rp.slice(t * nh * nr, nh * nr)) };
+                // SAFETY: as above, token t's rows of k and v
                 let (kt, vt) = unsafe { (kp.slice(t * kvd, kvd), vp.slice(t * kvd, kvd)) };
                 for hh in 0..nh {
                     let qh = &mut qt[hh * hd..(hh + 1) * hd];
@@ -1247,12 +1248,14 @@ impl Ink {
             let ids: Vec<u32> = choice[0].iter().map(|c| c.0 as u32).collect();
             let packs = self.w.experts_of(lw, ly.group, &ids)?;
             let k = ids.len();
-            let piece = |pk: &'_ [u8], p: &format::Piece| Mat {
-                ty: p.ty,
-                rows: p.rows as usize,
-                cols: p.cols as usize,
-                data: unsafe { std::slice::from_raw_parts(pk.as_ptr().add(p.at as usize), p.bytes as usize) },
-            };
+            fn piece<'a>(pk: &'a [u8], p: &format::Piece) -> Mat<'a> {
+                Mat {
+                    ty: p.ty,
+                    rows: p.rows as usize,
+                    cols: p.cols as usize,
+                    data: &pk[p.at as usize..][..p.bytes as usize],
+                }
+            }
             let xq = quant(&xn, 1, dm);
             let mut gu = vec![0.0f32; 2 * k * ffp];
             {

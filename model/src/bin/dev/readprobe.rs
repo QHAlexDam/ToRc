@@ -30,6 +30,7 @@ fn main() {
     let len = std::fs::metadata(path).unwrap().len();
     let w: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().chain([0]).collect();
     // GENERIC_READ, share read|write|delete, OPEN_EXISTING, NO_BUFFERING | OVERLAPPED
+    // SAFETY: w is a NUL-terminated UTF-16 path that outlives the call; the other pointers are null, as allowed
     let h = unsafe {
         CreateFileW(
             w.as_ptr(),
@@ -42,7 +43,10 @@ fn main() {
         )
     };
     assert!(h as isize != -1, "open failed");
+    // SAFETY: a fresh allocation of `bytes` (null on failure, checked below)
     let buf = unsafe { VirtualAlloc(std::ptr::null_mut(), bytes as usize, 0x3000, 4) };
+    assert!(!buf.is_null(), "VirtualAlloc failed");
+    // SAFETY: an unnamed manual-reset event, with no security attributes
     let ev = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
     let (mut call, mut wait, mut inline) = (0f64, 0f64, 0usize);
@@ -54,15 +58,18 @@ fn main() {
         let mut o =
             Overlapped { internal: 0, internal_high: 0, offset: at as u32, offset_high: (at >> 32) as u32, event: ev };
         let t = std::time::Instant::now();
+        // SAFETY: buf holds `bytes` (VirtualAlloc above), and o outlives the read: it is waited for below before the next one
         let ok = unsafe { ReadFile(h, buf, bytes, std::ptr::null_mut(), &mut o) };
         let c = t.elapsed().as_secs_f64();
         if ok != 0 {
             inline += 1;
         } else {
+            // SAFETY: a plain call, reading this thread's last error
             assert_eq!(unsafe { GetLastError() }, 997, "ReadFile failed"); // ERROR_IO_PENDING
         }
         let t2 = std::time::Instant::now();
         let mut got = 0u32;
+        // SAFETY: o is this read's OVERLAPPED, and the call waits for it to finish
         assert!(unsafe { GetOverlappedResult(h, &mut o, &mut got, 1) } != 0);
         wait += t2.elapsed().as_secs_f64();
         call += c;

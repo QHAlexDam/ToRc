@@ -697,6 +697,7 @@ impl Gemma {
                     rms_norm(xt, &resid[t * dm..(t + 1) * dm], w, eps);
                     kops::q8k_quantize(xt, qt);
                     if keep {
+                        // SAFETY: as above, token t's row of xe
                         unsafe { ep.slice(t * dm, dm) }.copy_from_slice(xt);
                     }
                 });

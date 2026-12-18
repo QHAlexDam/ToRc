@@ -133,6 +133,7 @@ impl GemmaNpu {
             // SAFETY: ctx holds only metadata tensors, and the buffer backs them all
             // an exception in ggml here (a buffer the driver will not map) comes back as an error (Linux)
             let buft = g.buft;
+            // SAFETY: ctx holds only metadata tensors, and the buffer type is the open session's
             let buf = match ggml::guarded(|| unsafe { (f.ggml_backend_alloc_ctx_tensors_from_buft)(ctx, buft) }) {
                 Ok(b) => b,
                 Err(e) => {
@@ -144,6 +145,7 @@ impl GemmaNpu {
                 drop_ctx();
                 return err("NPU: buffer allocation failed");
             }
+            // SAFETY: buf was just allocated for this context and is not null (checked)
             unsafe {
                 if weights {
                     // before the copies, so the weights are repacked for the HTP as they go in

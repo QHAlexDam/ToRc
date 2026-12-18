@@ -25,11 +25,14 @@ fn dot_group(w: &[i8], a: &[i8]) -> i32 {
 /// (x86mm::unpack_q2_0, neon::unpack_q2_0); elsewhere it is read one code at a time, as the format is packed.
 #[inline(always)]
 fn unpack(blk: &[u8], qv: &mut [i8; 64]) {
+    assert!(blk.len() >= 18);
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+    // SAFETY: an 18-byte block in (asserted) and 64 bytes out (qv's type); AVX2 is enabled at build time (cfg)
     unsafe {
         crate::x86mm::unpack_q2_0(blk.as_ptr(), qv.as_mut_ptr())
     };
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: an 18-byte block in (asserted above) and 64 bytes out (qv's type); NEON is baseline on aarch64
     unsafe {
         crate::neon::unpack_q2_0(blk.as_ptr(), qv.as_mut_ptr())
     };

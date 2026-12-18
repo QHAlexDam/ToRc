@@ -428,10 +428,18 @@ mod fast {
         /// [(p (hd / 8) + d) 16..][..16], eight bytes of each row together (sixteen dims to an st2). Rows past the
         /// last (the pairs that pad the count to a multiple of four, and an odd last row) repeat the final row; their
         /// scores are dropped. The output wants n.div_ceil(2).next_multiple_of(4) pairs of hd x 2 bytes.
+        ///
+        /// # Safety
+        /// The CPU has FEAT_DotProd and FEAT_I8MM, and rows points at n rows `stride` apart, each with hd readable
+        /// bytes. (n, hd and out's length are checked here.)
         #[target_feature(enable = "dotprod,i8mm")]
         pub(super) unsafe fn pack8(rows: *const i8, stride: usize, n: usize, hd: usize, out: &mut [i8]) {
+            let np = n.div_ceil(2).next_multiple_of(4);
+            assert!(n > 0 && hd.is_multiple_of(16) && out.len() >= np * hd * 2);
+            // SAFETY: the reads are rows 0..n of `rows`, hd bytes each, 16 at a time (the caller's contract, hd a
+            // multiple of 16); the writes are 16-byte pairs at (p * (hd / 8) + d / 8) * 16 with p < np and d < hd, so
+            // below np * hd * 2, inside out (asserted)
             unsafe {
-                let np = n.div_ceil(2).next_multiple_of(4);
                 for p in 0..np {
                     let src0 = rows.add((2 * p).min(n - 1) * stride);
                     let src1 = rows.add((2 * p + 1).min(n - 1) * stride);
@@ -644,7 +652,10 @@ mod fast {
     /// Packs the cache's rows base..base + n into kp (packed_len of them). The caller has checked i8mm.
     #[cfg(target_arch = "aarch64")]
     pub(super) fn pack_page(kv: &KvCache, base: usize, n: usize, hd: usize, kp: &mut [i8]) {
-        unsafe { arm::pack8(kv.k[base * hd..].as_ptr(), hd, n, hd, kp) };
+        let rows = &kv.k[base * hd..(base + n) * hd];
+        // SAFETY: n rows of hd bytes, hd apart, all inside `rows` (sliced above, so checked); i8mm was detected by the
+        // caller; pack8 checks n, hd and kp's length
+        unsafe { arm::pack8(rows.as_ptr(), hd, n, hd, kp) };
     }
 
     /// The scores of `scores` by the i8mm matrices (arm::dots_packed): the same quantize, the same split
@@ -681,6 +692,8 @@ mod fast {
         // the queries in matrix order too; the pad pairs repeat the last row and their scores are dropped
         let mut hp = [0i8; 4 * HD_MAX * 2];
         let mut lp = [0i8; 4 * HD_MAX * 2];
+        // SAFETY: hi and lo are NS rows HD_MAX apart, and hd <= HD_MAX bytes of each are read (checked above); i8mm was
+        // detected by the caller; pack8 checks hp's and lp's length
         unsafe {
             arm::pack8(hi.as_ptr().cast(), HD_MAX, NS, hd, &mut hp);
             arm::pack8(lo.as_ptr().cast(), HD_MAX, NS, hd, &mut lp);
@@ -1442,8 +1455,9 @@ impl Fattn {
         ex: Option<&Extras>,
     ) {
         let (hd, group) = (self.head_dim, self.n_head / self.n_head_kv);
-        // SAFETY (both): the slots (j, g) of this item's (KV head, page) are its own partials and no other item's
+        // SAFETY: the slots (j, g) of this item's (KV head, page) are its own partials and no other item's
         let stat = |j: usize, g: usize| unsafe { parts.stat(slot_page, j, kvh * group + g) };
+        // SAFETY: as stat, for the accumulators
         let acc = |j: usize, g: usize| unsafe { parts.acc(slot_page, j, kvh * group + g) };
         // the page's positions: from page_lo, and as far as the last token of the block can see (len of them)
         let page_lo = page * PAGE;
@@ -2538,10 +2552,10 @@ mod neon {
         assert!(sc.len() >= NS * PAGE && nt <= PAGE && qs.iter().all(|q| q.len() >= hd));
         let (at, ks) = (base * hd, &kv.k_scale[base..base + nt]);
         let qp = qs.map(|q| q.as_ptr());
-        // SAFETY: rows base..base + nt of the cache, hd numbers each, and the query rows are in bounds (checked)
         // TORC_ATTN_ROWS2=1: two positions a pass through scores_rows2, with the slots four at a time
         // (8 slots as two halves of 4). Each (position, slot) uses the same lanes and order, so the bits are the same
         static ROWS2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_ATTN_ROWS2"));
+        // SAFETY: rows base..base + nt of the cache, hd numbers each, and the query rows are in bounds (checked)
         unsafe {
             if !kv.k32.is_empty() {
                 assert!(kv.k32.len() >= at + nt * hd);

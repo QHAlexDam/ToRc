@@ -282,9 +282,11 @@ impl Mmproj {
             .files
             .iter()
             .map(|p| {
-                std::fs::File::open(p)
-                    .map_err(|e| format!("cannot open {p}: {e}"))
-                    .and_then(|f| unsafe { Mmap::map(&f) }.map_err(|e| format!("cannot map {p}: {e}")))
+                std::fs::File::open(p).map_err(|e| format!("cannot open {p}: {e}")).and_then(|f| {
+                    // SAFETY: the projector file is not modified while it is mapped (it is only read, and model files
+                    // do not change)
+                    unsafe { Mmap::map(&f) }.map_err(|e| format!("cannot map {p}: {e}"))
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
         // ggml names a matrix by its columns first, so the loader's shapes below are (cols, rows)

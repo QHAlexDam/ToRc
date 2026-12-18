@@ -118,6 +118,7 @@ impl Overlap {
             // SAFETY: r.o is the OVERLAPPED of the read started on this handle
             let ok = unsafe { GetOverlappedResult(self.handle(), &mut *r.o, &mut got, wait as i32) } != 0;
             if !ok {
+                // SAFETY: a plain call, reading this thread's last error
                 return if !wait && unsafe { GetLastError() } == ERROR_IO_INCOMPLETE {
                     Step::Running
                 } else {

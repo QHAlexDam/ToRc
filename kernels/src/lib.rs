@@ -58,6 +58,7 @@ pub use quant::{dequant, iq1s_grid, iq2s_grid, iq2xs_grid, iq2xxs_grid, iq3s_gri
 pub fn q4_0_dot(w: &[u8], x: &[Groups32]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("dotprod") {
+        // SAFETY: FEAT_DotProd was just detected; the kernel asserts w's length itself
         return unsafe { neon::q4_0_dot(w, x) };
     }
     #[cfg(target_arch = "x86_64")]
@@ -65,6 +66,7 @@ pub fn q4_0_dot(w: &[u8], x: &[Groups32]) -> f32 {
         && std::arch::is_x86_feature_detected!("fma")
         && std::arch::is_x86_feature_detected!("f16c")
     {
+        // SAFETY: AVX2, FMA and F16C were just detected; the kernel asserts w's length itself
         return unsafe { x86::q4_0_dot(w, x) };
     }
     q4_0_dot_scalar(w, x)
@@ -233,9 +235,12 @@ pub fn delta_rule_h_kda(
 ) {
     use core::arch::aarch64::*;
     assert!(dim.is_multiple_of(16) && state.len() >= v.len() * dim && o.len() >= v.len() && alpha.len() >= dim);
+    assert!(q.len() >= dim && k.len() >= dim);
     let mut r = vec![0.0f32; dim];
     for j in 0..v.len() {
         let row = &mut state[j * dim..(j + 1) * dim];
+        // SAFETY: NEON is baseline on aarch64; every load and store covers i..i + 16 <= dim (dim a multiple of 16),
+        // inside row (dim long), r (dim), and q, k and alpha (at least dim, asserted above)
         unsafe {
             // A(h,l): buckets a[h][0..4] and a[h][4..8] as one vector pair each
             let (mut a0, mut a1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
@@ -570,8 +575,11 @@ mod gdn_vec {
     #[inline]
     pub fn mulv(a: &[f32], b: &[f32], out: &mut [f32]) {
         use core::arch::x86_64::*;
+        let n = out.len();
+        assert!(a.len() >= n && b.len() >= n);
+        // SAFETY: the build targets x86-64-v3 (.cargo/config.toml: AVX2, FMA, F16C); every vector load and store
+        // covers i..i + 8 <= n or i..i + 4 <= n, inside a, b and out (asserted above)
         unsafe {
-            let n = out.len();
             let (mut i, ap, bp, op) = (0usize, a.as_ptr(), b.as_ptr(), out.as_mut_ptr());
             while i + 8 <= n {
                 _mm256_storeu_ps(op.add(i), _mm256_mul_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i))));
@@ -592,6 +600,8 @@ mod gdn_vec {
     #[inline]
     pub fn mulmev(acc: &mut [f32], b: &[f32]) {
         use core::arch::x86_64::*;
+        assert!(b.len() >= acc.len());
+        // SAFETY: x86-64-v3 build (see mulv); every vector load and store covers i..i + 8 <= n, inside acc and b
         unsafe {
             let n = acc.len();
             let mut i = 0usize;
@@ -611,11 +621,15 @@ mod gdn_vec {
     #[cfg(target_arch = "x86_64")]
     #[inline]
     pub fn dotv(a: &[f32], b: &[f32]) -> f32 {
+        assert!(b.len() >= a.len());
+        // SAFETY: dot_common's contract: b holds at least a's length (asserted)
         unsafe { dot_common(a, b, None) }
     }
     #[cfg(target_arch = "x86_64")]
     #[inline]
     pub fn dot3v(a: &[f32], b: &[f32], r: &[f32]) -> f32 {
+        assert!(b.len() >= a.len() && r.len() >= a.len());
+        // SAFETY: dot_common's contract: b and r hold at least a's length (asserted)
         unsafe { dot_common(a, b, Some(r)) }
     }
     /// The two dot shapes share one walk: 16 chain accumulators, row element i riding chain
@@ -625,6 +639,9 @@ mod gdn_vec {
     /// addends in the same order. The sub-16 tail (only reachable for lengths that are not
     /// multiples of 16; the chunk kernels always use multiples of 16) continues each chain
     /// through a stack array, keeping the ascending order per chain.
+    ///
+    /// # Safety
+    /// b, and r when given, hold at least a.len() values (the vector loads read them by pointer up to a.len()).
     #[cfg(target_arch = "x86_64")]
     unsafe fn dot_common(a: &[f32], b: &[f32], r: Option<&[f32]>) -> f32 {
         use core::arch::x86_64::*;
@@ -679,8 +696,11 @@ mod gdn_vec {
     #[inline]
     pub fn dothv(row: &[u16], b: &[f32]) -> f32 {
         use core::arch::x86_64::*;
+        let n = row.len();
+        assert!(b.len() >= n);
+        // SAFETY: x86-64-v3 build (see mulv); the vector loads cover i..i + 16 or i..i + 8 <= n of row and b, and the
+        // tail is read by index
         unsafe {
-            let n = row.len();
             let (mut c0, mut c1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
             let mut i = 0usize;
             while i + 16 <= n {
@@ -715,6 +735,8 @@ mod gdn_vec {
     #[inline]
     pub fn axpyv(dst: &mut [f32], src: &[f32], a: f32) {
         use core::arch::x86_64::*;
+        assert!(src.len() >= dst.len());
+        // SAFETY: x86-64-v3 build (see mulv); every vector load and store covers i..i + 8 <= n, inside dst and src
         unsafe {
             let n = dst.len();
             let (va, mut i) = (_mm256_set1_ps(a), 0usize);
@@ -736,8 +758,14 @@ mod gdn_vec {
     #[inline]
     pub fn closev(row: &mut [u16], glast: &[f32], dv: &[f32], dv_pitch: usize, j: usize, tail: &[f32], c: usize) {
         use core::arch::x86_64::*;
+        let dim = row.len();
+        assert!(
+            glast.len() >= dim
+                && (c == 0 || (tail.len() >= (c - 1) * dv_pitch + dim && dv.len() > (c - 1) * dv_pitch + j))
+        );
+        // SAFETY: x86-64-v3 build (see mulv); the loads and stores cover i..i + 4 <= dim of row and glast, and
+        // t * dv_pitch + i..+ 4 of tail with t < c; dv's element t * dv_pitch + j is in range (all asserted above)
         unsafe {
-            let dim = row.len();
             let mut i = 0usize;
             while i + 4 <= dim {
                 let h = _mm_loadl_epi64(row.as_ptr().add(i) as *const __m128i);
@@ -806,8 +834,11 @@ mod gdn_vec {
     #[inline]
     pub fn mulv(a: &[f32], b: &[f32], out: &mut [f32]) {
         use core::arch::aarch64::*;
+        let n = out.len();
+        assert!(a.len() >= n && b.len() >= n);
+        // SAFETY: NEON is baseline on aarch64; every vector load and store covers i..i + 4 with i + 8 <= n, inside a,
+        // b and out (asserted above)
         unsafe {
-            let n = out.len();
             let (mut i, ap, bp, op) = (0usize, a.as_ptr(), b.as_ptr(), out.as_mut_ptr());
             while i + 8 <= n {
                 vst1q_f32(op.add(i), vmulq_f32(vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i))));
@@ -824,6 +855,8 @@ mod gdn_vec {
     #[inline]
     pub fn mulmev(acc: &mut [f32], b: &[f32]) {
         use core::arch::aarch64::*;
+        assert!(b.len() >= acc.len());
+        // SAFETY: NEON is baseline on aarch64; every vector load and store covers i..i + 8 <= n, inside acc and b
         unsafe {
             let n = acc.len();
             let mut i = 0usize;
@@ -844,21 +877,37 @@ mod gdn_vec {
             }
         }
     }
+    /// s[i..n] then zeros, as one group of 4 (the tail of a vector walk, so no load reads past n).
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn pad4<T: Copy + Default>(s: &[T], i: usize, n: usize) -> [T; 4] {
+        let mut t = [T::default(); 4];
+        t[..n - i].copy_from_slice(&s[i..n]);
+        t
+    }
     #[cfg(target_arch = "aarch64")]
     #[inline]
     pub fn dotv(a: &[f32], b: &[f32]) -> f32 {
         use core::arch::aarch64::*;
+        let n = a.len();
+        assert!(b.len() >= n);
+        // SAFETY: NEON is baseline on aarch64; the loads cover i..i + 4 <= n, inside a and b, and a last group of
+        // fewer than 4 is read from a zero-padded copy (pad4). For a length that is a multiple of 4, as the chunk
+        // kernel's always is, the operations and their order are those of a plain 4-wide walk
         unsafe {
-            let n = a.len();
             let (mut s0, mut s1, mut i) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0), 0usize);
             while i + 8 <= n {
                 s0 = vfmaq_f32(s0, vld1q_f32(a.as_ptr().add(i)), vld1q_f32(b.as_ptr().add(i)));
                 s1 = vfmaq_f32(s1, vld1q_f32(a.as_ptr().add(i + 4)), vld1q_f32(b.as_ptr().add(i + 4)));
                 i += 8;
             }
-            while i < n {
+            while i + 4 <= n {
                 s0 = vfmaq_f32(s0, vld1q_f32(a.as_ptr().add(i)), vld1q_f32(b.as_ptr().add(i)));
                 i += 4;
+            }
+            if i < n {
+                let (ta, tb) = (pad4(a, i, n), pad4(b, i, n));
+                s0 = vfmaq_f32(s0, vld1q_f32(ta.as_ptr()), vld1q_f32(tb.as_ptr()));
             }
             hsumq(vaddq_f32(s0, s1))
         }
@@ -867,8 +916,10 @@ mod gdn_vec {
     #[inline]
     pub fn dot3v(a: &[f32], b: &[f32], r: &[f32]) -> f32 {
         use core::arch::aarch64::*;
+        let n = a.len();
+        assert!(b.len() >= n && r.len() >= n);
+        // SAFETY: as dotv, for a, b and r
         unsafe {
-            let n = a.len();
             let (mut s0, mut s1, mut i) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0), 0usize);
             while i + 8 <= n {
                 s0 = vfmaq_f32(
@@ -883,13 +934,17 @@ mod gdn_vec {
                 );
                 i += 8;
             }
-            while i < n {
+            while i + 4 <= n {
                 s0 = vfmaq_f32(
                     s0,
                     vmulq_f32(vld1q_f32(a.as_ptr().add(i)), vld1q_f32(b.as_ptr().add(i))),
                     vld1q_f32(r.as_ptr().add(i)),
                 );
                 i += 4;
+            }
+            if i < n {
+                let (ta, tb, tr) = (pad4(a, i, n), pad4(b, i, n), pad4(r, i, n));
+                s0 = vfmaq_f32(s0, vmulq_f32(vld1q_f32(ta.as_ptr()), vld1q_f32(tb.as_ptr())), vld1q_f32(tr.as_ptr()));
             }
             hsumq(vaddq_f32(s0, s1))
         }
@@ -898,8 +953,10 @@ mod gdn_vec {
     #[inline]
     pub fn dothv(row: &[u16], b: &[f32]) -> f32 {
         use core::arch::aarch64::*;
+        let n = row.len();
+        assert!(b.len() >= n);
+        // SAFETY: as dotv, for row (f16 bits) and b; fcvtl and hsumq are register-only
         unsafe {
-            let n = row.len();
             let (mut s0, mut s1, mut i) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0), 0usize);
             while i + 8 <= n {
                 let h = vld1q_u16(row.as_ptr().add(i));
@@ -907,9 +964,13 @@ mod gdn_vec {
                 s1 = vfmaq_f32(s1, fcvtl(vget_high_u16(h)), vld1q_f32(b.as_ptr().add(i + 4)));
                 i += 8;
             }
-            while i < n {
+            while i + 4 <= n {
                 s0 = vfmaq_f32(s0, vld1q_f32(b.as_ptr().add(i)), fcvtl(vld1_u16(row.as_ptr().add(i))));
                 i += 4;
+            }
+            if i < n {
+                let (th, tb) = (pad4(row, i, n), pad4(b, i, n));
+                s0 = vfmaq_f32(s0, vld1q_f32(tb.as_ptr()), fcvtl(vld1_u16(th.as_ptr())));
             }
             hsumq(vaddq_f32(s0, s1))
         }
@@ -918,6 +979,8 @@ mod gdn_vec {
     #[inline]
     pub fn axpyv(dst: &mut [f32], src: &[f32], a: f32) {
         use core::arch::aarch64::*;
+        assert!(src.len() >= dst.len());
+        // SAFETY: NEON is baseline on aarch64; every vector load and store covers i..i + 8 <= n, inside dst and src
         unsafe {
             let n = dst.len();
             let (va, mut i) = (vdupq_n_f32(a), 0usize);
@@ -942,8 +1005,14 @@ mod gdn_vec {
     #[inline]
     pub fn closev(row: &mut [u16], glast: &[f32], dv: &[f32], dv_pitch: usize, j: usize, tail: &[f32], c: usize) {
         use core::arch::aarch64::*;
+        let dim = row.len();
+        assert!(
+            glast.len() >= dim
+                && (c == 0 || (tail.len() >= (c - 1) * dv_pitch + dim && dv.len() > (c - 1) * dv_pitch + j))
+        );
+        // SAFETY: NEON is baseline on aarch64; the loads and stores cover i..i + 4 <= dim of row and glast, and
+        // t * dv_pitch + i..+ 4 of tail with t < c; dv's element t * dv_pitch + j is in range (all asserted above)
         unsafe {
-            let dim = row.len();
             let mut i = 0usize;
             while i + 4 <= dim {
                 let mut x = vmulq_f32(fcvtl(vld1_u16(row.as_ptr().add(i))), vld1q_f32(glast.as_ptr().add(i)));

@@ -844,9 +844,9 @@ fn rec_core(
     // is the sequence from t on, as a token step shifts it. The branch is per row rather than per element, so the loops
     // below run over contiguous channels and vectorise; each channel's steps are unchanged
     let seq = |k: usize, c0: usize| -> &[f32] {
-        // SAFETY: row k < dc - 1 of the window (dc - 1 rows of cc channels); only the item owning channels c0..c0 + ds
-        // writes them, and only after its last read
         if k + 1 < dc {
+            // SAFETY: row k < dc - 1 of the window (dc - 1 rows of cc channels); only the item owning channels
+            // c0..c0 + ds writes them, and only after its last read
             unsafe { std::slice::from_raw_parts(stc.at(k * cc + c0), ds) }
         } else {
             &mixed[(k + 1 - dc) * cc + c0..][..ds]
@@ -936,6 +936,7 @@ fn rec_core(
             // copy on first write: the rows' base goes into the tip, then their steps run there
             m.copy_from_slice(src);
         }
+        // SAFETY: the convolution's n rows of cc channels are complete (stage 1 ran before this stage) and only read now
         let cv = unsafe { std::slice::from_raw_parts(cp.at(0), n * cc) };
         let mut t0 = 0;
         if ly.kda && !f32s {
@@ -948,6 +949,11 @@ fn rec_core(
                     &cv[t0 * cc + 2 * kd + vh * ds + r0..],
                     &alpha[t0 * d_inner + vh * ds..],
                     &beta[t0 * nv + vh..],
+                    // SAFETY: NOT airtight (TORC_GDN_CHUNK only, off by default): the kernel writes only this item's
+                    // `rows` outputs of each token (stride d_inner), but this one slice also spans other items'
+                    // outputs between them, which those items write at the same time. Overlapping &mut slices across
+                    // threads break Rust's aliasing rules even with disjoint writes; the kernel should take a pointer
+                    // and a stride instead (left for the switch's next change)
                     unsafe { ap.slice(t0 * d_inner + vh * ds + r0, (chunk - 1) * d_inner + rows) },
                     scale,
                     chunk,
@@ -975,7 +981,10 @@ fn rec_core(
         if f32s && *SIGMA && n >= SIGMA_MIN && !ly.kda {
             // SAFETY: as below (4-aligned, rows * ds f32s; the base, when given, is the state's twin)
             let m32 = unsafe { std::slice::from_raw_parts_mut(m.as_mut_ptr() as *mut f32, rows * ds) };
-            let s32 = src_rows.map(|s| unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, rows * ds) });
+            let s32 = src_rows.map(|s| {
+                // SAFETY: the base is the state's twin: 4-aligned, the same rows * ds f32s
+                unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, rows * ds) }
+            });
             let (mut cp, mut cn) = (vec![0f32; rows], vec![0f32; rows]);
             let mut sigma = 1.0f32;
             let mut kp: &[f32] = &cv[kd + kh * ds..kd + (kh + 1) * ds];
@@ -983,6 +992,7 @@ fn rec_core(
                 let row = &cv[t * cc..(t + 1) * cc];
                 let (q, k) = (&row[kh * ds..(kh + 1) * ds], &row[kd + kh * ds..kd + (kh + 1) * ds]);
                 let v = &row[2 * kd + vh * ds + r0..][..rows];
+                // SAFETY: the item owns outputs r0..r0 + rows of value head vh for every token
                 let o = unsafe { ap.slice(t * d_inner + vh * ds + r0, rows) };
                 // a decay that would take sigma below 1e-6 is folded into S' this token, and sigma restarts at 1
                 let s1 = sigma * alpha[t * nv + vh];
@@ -1017,16 +1027,16 @@ fn rec_core(
             let row = &cv[t * cc..(t + 1) * cc];
             let (q, k) = (&row[kh * ds..(kh + 1) * ds], &row[kd + kh * ds..kd + (kh + 1) * ds]);
             let v = &row[2 * kd + vh * ds + r0..][..rows];
+            // SAFETY: the item owns outputs r0..r0 + rows of value head vh for every token
             let o = unsafe { ap.slice(t * d_inner + vh * ds + r0, rows) };
             if f32s {
                 // SAFETY: the buffer is 4-aligned (asserted), and these rows are rows * ds f32s (2 u16 each)
                 let m32 = unsafe { std::slice::from_raw_parts_mut(m.as_mut_ptr() as *mut f32, rows * ds) };
-                // a tip's first step reads the base and writes the tip, with no copy first SAFETY: the base buffer is
-                // the state's twin (4-aligned, with the same rows)
-                let s32 = (t == 0)
-                    .then_some(src_rows)
-                    .flatten()
-                    .map(|s| unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, rows * ds) });
+                // a tip's first step reads the base and writes the tip, with no copy first
+                let s32 = (t == 0).then_some(src_rows).flatten().map(|s| {
+                    // SAFETY: the base buffer is the state's twin (4-aligned, with the same rows)
+                    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, rows * ds) }
+                });
                 kernels::delta_rule_f32(s32, m32, q, k, v, alpha[t * nv + vh], beta[t * nv + vh], scale, o, ds);
             } else if ly.kda {
                 // the decay is this head's channels of the token's per-channel vector

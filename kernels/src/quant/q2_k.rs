@@ -45,6 +45,7 @@ fn unpack(blk: &[u8], qv: &mut [i8; 256]) {
 /// for a block one vector sees once.
 #[inline(always)]
 fn ints_from_block(blk: &[u8], xa: &BlockQ8K) -> (i32, i32) {
+    assert!(blk.len() >= 84);
     let sc = &blk[0..16];
     let (mut sumi, mut summs) = (0i32, 0i32);
     #[cfg(any(
@@ -54,6 +55,7 @@ fn ints_from_block(blk: &[u8], xa: &BlockQ8K) -> (i32, i32) {
     {
         let mut qv = [0i8; 256];
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: an 84-byte block in (asserted above) and 256 bytes out (qv); NEON is baseline on aarch64
         unsafe {
             crate::neon::unpack_q2_k(blk.as_ptr(), qv.as_mut_ptr())
         };

@@ -187,7 +187,12 @@ fn load_lib(dir: &str) -> Result<impl Fn(&CStr) -> *const c_void, String> {
     Ok(move |n: &CStr| {
         // SAFETY: valid module handles and a NUL-terminated name
         let p = unsafe { GetProcAddress(m, n.as_ptr()) };
-        if p.is_null() { unsafe { GetProcAddress(base, n.as_ptr()) } } else { p }
+        if p.is_null() {
+            // SAFETY: as above, for the base module
+            unsafe { GetProcAddress(base, n.as_ptr()) }
+        } else {
+            p
+        }
     })
 }
 
@@ -348,6 +353,9 @@ impl Ggml {
         let get = load_lib(&dir)?;
         // SAFETY: the pointers are ggml's exports
         let f = unsafe { Fns::load(&get)? };
+        // SAFETY: calls into the ggml just loaded, each through the export of the signature ggml.h declares (Fns);
+        // the device names it returns are NUL-terminated strings it owns; ggml_backend_load_all_from_path, when there,
+        // is declared void ggml_backend_load_all_from_path(const char *) and gets a NUL-terminated path
         unsafe {
             (f.ggml_log_set)(Some(log_cb), std::ptr::null_mut());
             let find = |f: &Fns| {
@@ -402,10 +410,13 @@ impl Ggml {
 
 impl Drop for Ggml {
     fn drop(&mut self) {
-        // SAFETY: the session this struct opened; the DLLs stay loaded, since their threads may outlive it. Guarded
-        // like every call that can reach the driver (see guarded)
+        // guarded like every call that can reach the driver (see guarded)
         let (free, be) = (self.f.ggml_backend_free, self.be);
-        let _ = guarded(|| unsafe { free(be) });
+        let _ = guarded(|| {
+            // SAFETY: the session this struct opened, freed once (here); the DLLs stay loaded, since their threads may
+            // outlive it
+            unsafe { free(be) }
+        });
     }
 }
 

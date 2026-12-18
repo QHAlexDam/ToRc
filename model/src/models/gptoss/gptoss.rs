@@ -356,6 +356,7 @@ impl Oss {
                     // KvCache keeps each KV head's rows together, cap rows a head
                     for g in 0..nkv {
                         let slot = g * cap + pos0 as usize + t;
+                        // SAFETY: as above: slot g * cap + pos0 + t is token t's row of head g, written by item t only
                         unsafe {
                             *ksp.at(slot) = quant16(&kt[g * hd..(g + 1) * hd], k16.slice(slot * hd, hd));
                             *vsp.at(slot) = quant16(&vt[g * hd..(g + 1) * hd], v16.slice(slot * hd, hd));

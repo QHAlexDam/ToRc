@@ -172,6 +172,7 @@ pub(crate) fn total_phys() -> Option<u64> {
         }
         let mut s =
             Status { len: std::mem::size_of::<Status>() as u32, load: 0, total_phys: 0, avail_phys: 0, rest: [0; 5] };
+        // SAFETY: s is a Status with its length set, as GlobalMemoryStatusEx asks, and lives through the call
         if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 {
             return Some(s.total_phys);
         }
@@ -282,6 +283,7 @@ fn avail_phys() -> Option<u64> {
         }
         let mut s =
             Status { len: std::mem::size_of::<Status>() as u32, load: 0, total_phys: 0, avail_phys: 0, rest: [0; 5] };
+        // SAFETY: as in total_phys
         if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 {
             return Some(s.avail_phys);
         }

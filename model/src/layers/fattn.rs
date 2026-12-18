@@ -99,6 +99,7 @@ impl Partials {
     /// No other thread may use the same (page, j, h) at the same time.
     #[allow(clippy::mut_from_ref)]
     unsafe fn stat(&self, page: usize, j: usize, h: usize) -> &mut [f32] {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe { self.stat.slice(self.index(page, j, h) * 2, 2) }
     }
 
@@ -108,6 +109,7 @@ impl Partials {
     /// As for stat.
     #[allow(clippy::mut_from_ref)]
     unsafe fn acc(&self, page: usize, j: usize, h: usize) -> &mut [f32] {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe { self.acc.slice(self.index(page, j, h) * self.head_dim, self.head_dim) }
     }
 }
@@ -371,9 +373,12 @@ mod fast {
         use std::arch::aarch64::*;
         use std::arch::asm;
 
+        /// # Safety
+        /// The CPU must have dotprod (the #[target_feature] below).
         #[inline]
         #[target_feature(enable = "dotprod")]
         unsafe fn sdot(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+            // SAFETY: registers only, on the CPU features this function requires
             unsafe {
                 asm!("sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b", acc = inout(vreg) acc, a = in(vreg) a, b = in(vreg) b,
                     options(pure, nomem, nostack));
@@ -382,9 +387,13 @@ mod fast {
         }
 
         /// USDOT: acc.4s += u.16b (unsigned) . s.16b (signed).
+        ///
+        /// # Safety
+        /// The CPU must have i8mm (the #[target_feature] below).
         #[inline]
         #[target_feature(enable = "i8mm")]
         unsafe fn usdot(mut acc: int32x4_t, u: uint8x16_t, s: int8x16_t) -> int32x4_t {
+            // SAFETY: registers only, on the CPU features this function requires
             unsafe {
                 asm!("usdot {acc:v}.4s, {u:v}.16b, {s:v}.16b", acc = inout(vreg) acc, u = in(vreg) u, s = in(vreg) s,
                     options(pure, nomem, nostack));
@@ -404,9 +413,13 @@ mod fast {
         /// The matrix multiply of i8mm: acc.4s += A . B^T over two rows of eight bytes each (eight numbers to an
         /// instruction where a dot does four), signed and unsigned-first. Both take the same integer sums the dots
         /// above do, so a score built from them is the same bits.
+        ///
+        /// # Safety
+        /// The CPU must have i8mm (the #[target_feature] below).
         #[inline]
         #[target_feature(enable = "i8mm")]
         unsafe fn mm8(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+            // SAFETY: registers only, on the CPU features this function requires
             unsafe {
                 asm!("smmla {acc:v}.4s, {a:v}.16b, {b:v}.16b", acc = inout(vreg) acc, a = in(vreg) a,
                     b = in(vreg) b, options(pure, nomem, nostack));
@@ -414,9 +427,12 @@ mod fast {
             acc
         }
 
+        /// # Safety
+        /// The CPU must have i8mm (the #[target_feature] below).
         #[inline]
         #[target_feature(enable = "i8mm")]
         unsafe fn mm8u(mut acc: int32x4_t, a: uint8x16_t, b: int8x16_t) -> int32x4_t {
+            // SAFETY: registers only, on the CPU features this function requires
             unsafe {
                 asm!("usmmla {acc:v}.4s, {a:v}.16b, {b:v}.16b", acc = inout(vreg) acc, a = in(vreg) a,
                     b = in(vreg) b, options(pure, nomem, nostack));
@@ -1401,6 +1417,7 @@ impl Fattn {
         };
         let mut top = sink.unwrap_or(f32::NEG_INFINITY);
         for p in 0..pages {
+            // SAFETY: within this function's contract (its # Safety section above)
             let m = unsafe { parts.stat(p, j, h)[0] };
             if m > top {
                 top = m;
@@ -1416,9 +1433,11 @@ impl Fattn {
         };
         for p in 0..pages {
             // an empty page (post: -inf, sum 0, values unwritten) would add e x 0: skipped, the same bits
+            // SAFETY: within this function's contract (its # Safety section above)
             if unsafe { parts.stat(p, j, h)[0] } == f32::NEG_INFINITY {
                 continue;
             }
+            // SAFETY: within this function's contract (its # Safety section above)
             let (st, acc) = unsafe { (parts.stat(p, j, h), parts.acc(p, j, h)) };
             let e = expf(st[0] - top);
             total = e.mul_add(st[1], total);
@@ -2322,6 +2341,7 @@ mod neon {
         out: [*mut f32; NS],
         first: bool,
     ) {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             if first {
                 return values_rows::<NS, f32>(vf, tn, hd, w, out);
@@ -2430,8 +2450,12 @@ mod neon {
 
     /// Eight lanes in two registers (lanes 0-3 in a, 4-7 in b) summed as fold8's tree: two pairwise adds give
     /// (0 + 1) + (2 + 3) and (4 + 5) + (6 + 7), then the two are added.
+    ///
+    /// # Safety
+    /// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
     #[inline(always)]
     unsafe fn fold(a: float32x4_t, b: float32x4_t) -> f32 {
+        // SAFETY: registers only, on the CPU features this function requires
         unsafe {
             let pairs = vpaddq_f32(a, b);
             let quads = vpaddq_f32(pairs, pairs);
@@ -2441,10 +2465,14 @@ mod neon {
 
     /// crate::act::expf on four lanes, step for step (the same fused operations in the same order), so every lane has
     /// the scalar function's bits.
+    ///
+    /// # Safety
+    /// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
     #[inline(always)]
     pub(super) unsafe fn exp4(x: float32x4_t) -> float32x4_t {
         use crate::act::{EXP_MAX, EXP_MIN, EXP_P, LN_2_LO, ROUND_SHIFT};
         use std::f32::consts::{LN_2, LOG2_E};
+        // SAFETY: registers only, on the CPU features this function requires
         unsafe {
             let x = vminnmq_f32(vmaxnmq_f32(x, vdupq_n_f32(EXP_MIN)), vdupq_n_f32(EXP_MAX));
             let t = vfmaq_f32(vdupq_n_f32(ROUND_SHIFT), x, vdupq_n_f32(LOG2_E));
@@ -2828,9 +2856,13 @@ mod neon {
     }
 
     /// SDOT: acc.4s += a.16b . b.16b, four signed bytes to each sum (as fast::arm's).
+    ///
+    /// # Safety
+    /// The CPU must have dotprod (the #[target_feature] below).
     #[inline]
     #[target_feature(enable = "dotprod")]
     unsafe fn q8_sdot(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        // SAFETY: registers only, on the CPU features this function requires
         unsafe {
             std::arch::asm!("sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b", acc = inout(vreg) acc, a = in(vreg) a,
                 b = in(vreg) b, options(pure, nomem, nostack));
@@ -2845,6 +2877,7 @@ mod neon {
     /// The processor has dotprod; k holds dim numbers and q dim for each of the sums.
     #[target_feature(enable = "dotprod")]
     pub(super) unsafe fn ix8_dots(k: *const i8, q: *const i8, dim: usize, sums: &mut [i32]) {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             let (nh, d16) = (sums.len(), dim / 16 * 16);
             let mut h = 0;
@@ -2897,6 +2930,7 @@ mod neon {
         sc: *mut f32,
         sw: usize,
     ) {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             let nb = hd / Q8B;
             for (c, &i) in pl.iter().enumerate() {
@@ -2967,6 +3001,7 @@ mod neon {
         sw: usize,
         out: [*mut f32; NS],
     ) {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             let (cnt, nb) = (pl.len(), hd / Q8B);
             let cnt4 = cnt.div_ceil(4) * 4;
@@ -3028,10 +3063,14 @@ mod neon {
 
     /// Eight 16-bit integers as half-precision floats (SCVTF on .8h, exact for an int8's range). The half-precision
     /// registers here are held as uint16x8_t: the bits, which only these instructions read as floats.
+    ///
+    /// # Safety
+    /// The CPU must have fp16 (the #[target_feature] below).
     #[inline]
     #[target_feature(enable = "fp16")]
     unsafe fn h_from_i16(x: int16x8_t) -> uint16x8_t {
         let r: uint16x8_t;
+        // SAFETY: registers only, on the CPU features this function requires
         unsafe {
             std::arch::asm!("scvtf {r:v}.8h, {x:v}.8h", r = out(vreg) r, x = in(vreg) x,
                 options(pure, nomem, nostack));
@@ -3040,10 +3079,14 @@ mod neon {
     }
 
     /// Four floats rounded to half precision (FCVTN, to nearest).
+    ///
+    /// # Safety
+    /// The CPU must have fp16 (the #[target_feature] below).
     #[inline]
     #[target_feature(enable = "fp16")]
     unsafe fn h_from_f32(x: float32x4_t) -> uint16x4_t {
         let r: uint16x4_t;
+        // SAFETY: registers only, on the CPU features this function requires
         unsafe {
             std::arch::asm!("fcvtn {r:v}.4h, {x:v}.4s", r = out(vreg) r, x = in(vreg) x,
                 options(pure, nomem, nostack));
@@ -3052,10 +3095,14 @@ mod neon {
     }
 
     /// Eight half-precision floats as f32 (FCVTL / FCVTL2, exact): lanes 0-3 and 4-7.
+    ///
+    /// # Safety
+    /// The CPU must have fp16 (the #[target_feature] below).
     #[inline]
     #[target_feature(enable = "fp16")]
     unsafe fn h_to_f32(x: uint16x8_t) -> (float32x4_t, float32x4_t) {
         let (lo, hi): (float32x4_t, float32x4_t);
+        // SAFETY: registers only, on the CPU features this function requires
         unsafe {
             std::arch::asm!("fcvtl {lo:v}.4s, {x:v}.4h", "fcvtl2 {hi:v}.4s, {x:v}.8h",
                 lo = out(vreg) lo, hi = out(vreg) hi, x = in(vreg) x, options(pure, nomem, nostack));
@@ -3070,6 +3117,7 @@ mod neon {
             #[inline]
             #[target_feature(enable = "fp16")]
             unsafe fn $name(mut acc: uint16x8_t, v: uint16x8_t, w: uint16x8_t) -> uint16x8_t {
+                // SAFETY: registers only, on the CPU features this function requires
                 unsafe {
                     std::arch::asm!($asm, acc = inout(vreg) acc, v = in(vreg) v, w = in(vreg_low16) w,
                         options(pure, nomem, nostack));
@@ -3094,6 +3142,7 @@ mod neon {
             #[target_feature(enable = "fp16")]
             unsafe fn $name(v: uint16x8_t, w: uint16x8_t) -> uint16x8_t {
                 let r: uint16x8_t;
+                // SAFETY: registers only, on the CPU features this function requires
                 unsafe {
                     std::arch::asm!($asm, r = out(vreg) r, v = in(vreg) v, w = in(vreg_low16) w,
                         options(pure, nomem, nostack));
@@ -3148,6 +3197,7 @@ mod neon {
         sw: usize,
         out: [*mut f32; NS],
     ) {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             let (cnt, nb) = (pl.len(), hd / Q8B);
             let cnt8 = cnt.div_ceil(8) * 8;
@@ -3398,8 +3448,12 @@ mod neon {
     static KEEP: [u32; 16] = [!0, !0, !0, !0, !0, !0, !0, !0, 0, 0, 0, 0, 0, 0, 0, 0];
 
     /// Four positions' weights: expf(s - top) where s - top >= floor, else +0.
+    ///
+    /// # Safety
+    /// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
     #[inline(always)]
     unsafe fn soft4(s: float32x4_t, top: float32x4_t, floor: float32x4_t) -> float32x4_t {
+        // SAFETY: registers only, on the CPU features this function requires
         unsafe {
             let d = vsubq_f32(s, top);
             vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(exp4(d)), vcgeq_f32(d, floor)))

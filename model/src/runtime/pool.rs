@@ -778,12 +778,14 @@ impl<T> SyncPtr<T> {
     /// # Safety
     /// off must be inside the slice this was made from.
     pub unsafe fn at(&self, off: usize) -> *mut T {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe { self.0.add(off) }
     }
     /// # Safety
     /// No other task may touch [off, off + len) while the returned slice lives.
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn slice(&self, off: usize, len: usize) -> &mut [T] {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe { std::slice::from_raw_parts_mut(self.0.add(off), len) }
     }
 }
@@ -801,6 +803,7 @@ impl Q8Ptr {
     /// # Safety
     /// As SyncPtr::slice, for blocks [off, off + len) of both arrays.
     pub unsafe fn slice(&self, off: usize, len: usize) -> kernels::Q8m<'_> {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe { kernels::Q8m { k: self.k.slice(off, len), g: self.g.slice(off, len) } }
     }
     /// Blocks [off, off + len) of both arrays, read-only.
@@ -808,6 +811,7 @@ impl Q8Ptr {
     /// # Safety
     /// No task may write those blocks while the returned view lives.
     pub unsafe fn part(&self, off: usize, len: usize) -> kernels::Q8s<'_> {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             kernels::Q8s {
                 k: std::slice::from_raw_parts(self.k.at(off), len),

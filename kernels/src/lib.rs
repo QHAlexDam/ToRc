@@ -16,6 +16,7 @@
 pub(crate) unsafe fn zeroed_prefix<T, const N: usize>(s: &mut core::mem::MaybeUninit<[T; N]>, len: usize) -> &mut [T] {
     assert!(len <= N);
     let p = s.as_mut_ptr().cast::<T>();
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         core::ptr::write_bytes(p, 0, len);
         core::slice::from_raw_parts_mut(p, len)
@@ -799,31 +800,41 @@ mod gdn_vec {
     }
 
     // ---- NEON (aarch64 baseline; the fcvt pairs follow the house asm pattern in platform/cpu/neon.rs)
+    /// # Safety
+    /// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
     #[cfg(target_arch = "aarch64")]
     #[inline]
     pub(super) unsafe fn fcvtl(h: core::arch::aarch64::uint16x4_t) -> core::arch::aarch64::float32x4_t {
         use core::arch::asm;
         let o;
+        // SAFETY: registers only, on the CPU features this function requires
         unsafe {
             asm!("fcvtl {o:v}.4s, {h:v}.4h", o = out(vreg) o, h = in(vreg) h, options(pure, nomem, nostack));
         }
         o
     }
+    /// # Safety
+    /// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
     #[cfg(target_arch = "aarch64")]
     #[inline]
     pub(super) unsafe fn fcvtn(x: core::arch::aarch64::float32x4_t) -> core::arch::aarch64::uint16x4_t {
         use core::arch::asm;
         let o;
+        // SAFETY: registers only, on the CPU features this function requires
         unsafe {
             asm!("fcvtn {o:v}.4h, {x:v}.4s", o = out(vreg) o, x = in(vreg) x, options(pure, nomem, nostack));
         }
         o
     }
     /// fixed-order horizontal add: (0 + 2) then (1 + 3), then add the pair sums
+    ///
+    /// # Safety
+    /// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
     #[cfg(target_arch = "aarch64")]
     #[inline]
     unsafe fn hsumq(v: core::arch::aarch64::float32x4_t) -> f32 {
         use core::arch::aarch64::*;
+        // SAFETY: registers only, on the CPU features this function requires
         unsafe {
             let a = vadd_f32(vget_low_f32(v), vget_high_f32(v));
             let b = vext_f32::<1>(a, a);

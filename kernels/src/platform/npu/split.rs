@@ -887,6 +887,7 @@ impl Npu {
     /// # Safety
     /// Every pointer in the groups must be valid for its use (inputs read, outputs written) until this returns.
     pub unsafe fn run(&mut self, g: &[NpuGroup]) -> bool {
+        // SAFETY: within this function's contract (its # Safety section above)
         let started = unsafe { self.begin(g) };
         started && self.finish()
     }

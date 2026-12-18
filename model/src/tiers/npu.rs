@@ -887,6 +887,7 @@ pub fn hot(layer: u32, n: usize) -> Vec<(usize, [i32; 3])> {
 /// Each x holds n x cols floats until this returns (they are copied in). Each y holds n x rows-of-down floats and must
 /// stay valid, and untouched by anything else, until finish returns. After a true return the caller must call finish.
 pub unsafe fn begin_ffns(f: &[Ffn], cols: usize) -> bool {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe { imp::begin_ffns(f, cols) }
 }
 

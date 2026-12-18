@@ -8,9 +8,13 @@ use core::arch::aarch64::*;
 use core::arch::asm;
 
 /// SDOT: acc.4s += a.16b . b.16b (vdotq_s32 is still unstable in core::arch).
+///
+/// # Safety
+/// The CPU must have dotprod (the #[target_feature] below).
 #[inline]
 #[target_feature(enable = "dotprod")]
 unsafe fn sdot(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    // SAFETY: registers only, on the CPU features this function requires
     unsafe {
         asm!("sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b", acc = inout(vreg) acc, a = in(vreg) a, b = in(vreg) b,
             options(pure, nomem, nostack));
@@ -19,9 +23,13 @@ unsafe fn sdot(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
 }
 
 /// SDOT by element: acc.4s += a.16b . b.4b[I], i.e. each lane's 4 bytes of a against the 4 bytes in lane I of b.
+///
+/// # Safety
+/// The CPU must have dotprod (the #[target_feature] below).
 #[inline]
 #[target_feature(enable = "dotprod")]
 unsafe fn sdot_lane<const I: i32>(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    // SAFETY: registers only, on the CPU features this function requires
     unsafe {
         asm!("sdot {acc:v}.4s, {a:v}.16b, {b:v}.4b[{i}]", acc = inout(vreg) acc, a = in(vreg) a, b = in(vreg) b,
             i = const I, options(pure, nomem, nostack));
@@ -30,8 +38,12 @@ unsafe fn sdot_lane<const I: i32>(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t
 }
 
 /// A 4 x 4 transpose of 32-bit lanes: out[j] holds lane j of r0..r3.
+///
+/// # Safety
+/// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
 #[inline]
 unsafe fn tr4(r: [int8x16_t; 4]) -> [int8x16_t; 4] {
+    // SAFETY: registers only, on the CPU features this function requires
     unsafe {
         let (a, b, c, d) = (
             vreinterpretq_u32_s8(r[0]),
@@ -74,6 +86,7 @@ pub unsafe fn q4_0_gemm4(
     let nb = x.len() / nv;
     assert!(nv > 0 && x.len() == nv * nb && rows.is_multiple_of(4) && row_bytes >= nb * 8 * Q4_0_BLOCK);
     assert!(w.len() >= rows * row_bytes);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let m15 = vdupq_n_u8(15);
         let mut acc = vec![vdupq_n_f32(0.0); nv * 8];
@@ -129,9 +142,13 @@ pub unsafe fn q4_0_gemm4(
 
 /// SMMLA (FEAT_I8MM): acc.4s += A . B^T, where A is the 2 x 8 bytes of a (its halves are rows 0 and 1) and B those of
 /// b. The lanes are [a0.b0, a0.b1, a1.b0, a1.b1]: 32 products an instruction, against SDOT's 16.
+///
+/// # Safety
+/// The CPU must have i8mm (the #[target_feature] below).
 #[inline]
 #[target_feature(enable = "i8mm")]
 pub(crate) unsafe fn smmla(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    // SAFETY: registers only, on the CPU features this function requires
     unsafe {
         asm!("smmla {acc:v}.4s, {a:v}.16b, {b:v}.16b", acc = inout(vreg) acc, a = in(vreg) a, b = in(vreg) b,
             options(pure, nomem, nostack));
@@ -140,9 +157,13 @@ pub(crate) unsafe fn smmla(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> in
 }
 
 /// FCVTL: 4 fp16 values (as raw bits) widened exactly to f32 (float16x4_t is still unstable in core::arch).
+///
+/// # Safety
+/// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
 #[inline]
 unsafe fn fcvtl(h: uint16x4_t) -> float32x4_t {
     let o: float32x4_t;
+    // SAFETY: registers only, on the CPU features this function requires
     unsafe {
         asm!("fcvtl {o:v}.4s, {h:v}.4h", o = out(vreg) o, h = in(vreg) h, options(pure, nomem, nostack));
     }
@@ -150,8 +171,12 @@ unsafe fn fcvtl(h: uint16x4_t) -> float32x4_t {
 }
 
 /// The halves of two registers paired up for SMMLA: [a.lo, b.lo] and [a.hi, b.hi].
+///
+/// # Safety
+/// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
 #[inline]
 unsafe fn pair64(a: int8x16_t, b: int8x16_t) -> (int8x16_t, int8x16_t) {
+    // SAFETY: registers only, on the CPU features this function requires
     unsafe {
         let (a, b) = (vreinterpretq_u64_s8(a), vreinterpretq_u64_s8(b));
         (vreinterpretq_s8_u64(vzip1q_u64(a, b)), vreinterpretq_s8_u64(vzip2q_u64(a, b)))
@@ -385,6 +410,7 @@ pub unsafe fn gemm_mmla_packed<B: MmlaBlock>(
             let p1 = (p0 + *VPANEL).min(np);
             let nv1 = (2 * p1).min(nv) - 2 * p0;
             let pk1 = &pk[p0 * nb * 8..];
+            // SAFETY: within this function's contract (its # Safety section above)
             unsafe {
                 let y1 = y.add(2 * p0 * y_stride);
                 if r8 > 0 {
@@ -406,6 +432,7 @@ pub unsafe fn gemm_mmla_packed<B: MmlaBlock>(
         }
         return;
     }
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         if r8 > 0 {
             gemm_mmla_tiles::<B, 4>(w, row_bytes, r8, pk, nv, nb, y, y_stride);
@@ -594,6 +621,7 @@ pub unsafe fn gemm_q4x4(w: &[u8], rows: usize, pk: &[Packed], nv: usize, nb: usi
     static MIN8: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::switches::num("TORC_MMLA8_MIN").unwrap_or(16));
     let r8 = if nv >= *MIN8 { rows / 8 * 8 } else { 0 };
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         if r8 > 0 {
             gemm_q4x4_tiles::<2>(w, r8, pk, nv, nb, y, y_stride);
@@ -712,6 +740,7 @@ pub unsafe fn q4x4_matmul(w: &[u8], rows: usize, x: &[Groups32], nv: usize, y: *
     let nb = x.len() / nv;
     let quad = nb * 8 * Q4X4_GROUP;
     assert!(rows.is_multiple_of(4) && (1..=3).contains(&nv) && x.len() == nv * nb && w.len() >= rows / 4 * quad);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         match nv {
             1 => q4x4_pass::<1>(w, rows, x, nb, y, y_stride),
@@ -775,6 +804,7 @@ pub use crate::lay::{Q8_LAY_GROUP, q8_0_lay4};
 /// w and a must each point at 16 readable bytes.
 #[inline(always)]
 pub(crate) unsafe fn dot_w16(w: *const i8, a: *const i8) -> i32 {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let (wv, av) = (vld1q_s8(w), vld1q_s8(a));
         let s = vpaddlq_s16(vmull_s8(vget_low_s8(wv), vget_low_s8(av)));
@@ -788,6 +818,7 @@ pub(crate) unsafe fn dot_w16(w: *const i8, a: *const i8) -> i32 {
 /// w and a must each point at 32 readable bytes.
 #[inline(always)]
 pub(crate) unsafe fn dot_w32(w: *const i8, a: *const i8) -> i32 {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let (w0, a0, w1, a1) = (vld1q_s8(w), vld1q_s8(a), vld1q_s8(w.add(16)), vld1q_s8(a.add(16)));
         let mut s = vpaddlq_s16(vmull_s8(vget_low_s8(w0), vget_low_s8(a0)));
@@ -805,6 +836,7 @@ pub(crate) unsafe fn dot_w32(w: *const i8, a: *const i8) -> i32 {
 /// blk must point at an 18-byte Q2_0 block and out at 64 writable bytes.
 #[inline(always)]
 pub(crate) unsafe fn unpack_q2_0(blk: *const u8, out: *mut i8) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let (src, m3, one) = (vld1q_u8(blk.add(2)), vdupq_n_u8(3), vdupq_n_s8(1));
         let f = |v: uint8x16_t| vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v, m3)), one);
@@ -821,6 +853,7 @@ pub(crate) unsafe fn unpack_q2_0(blk: *const u8, out: *mut i8) {
 /// blk must point at an 84-byte Q2_K block and out at 256 writable bytes.
 #[inline(always)]
 pub(crate) unsafe fn unpack_q2_k(blk: *const u8, out: *mut i8) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let m3 = vdupq_n_u8(3);
         for h in 0..4usize {
@@ -891,6 +924,7 @@ pub unsafe fn gemm_x4<B: X4>(w: &[u8], rows: usize, pk: &[Packed], nv: usize, nb
     static MIN8: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::switches::num("TORC_MMLA8_MIN").unwrap_or(16));
     let r8 = if nv >= *MIN8 { rows / 8 * 8 } else { 0 };
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         if r8 > 0 {
             gemm_x4_tiles::<B, 2>(w, r8, pk, nv, nb, y, y_stride);
@@ -1003,6 +1037,7 @@ pub unsafe fn x4_matmul<B: X4>(w: &[u8], rows: usize, x: &[Groups32], nv: usize,
     let nb = x.len() / nv;
     let quad = nb * 8 * B::GROUP;
     assert!(rows.is_multiple_of(4) && (1..=3).contains(&nv) && x.len() == nv * nb && w.len() >= rows / 4 * quad);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         match nv {
             1 => x4_pass::<B, 1>(w, rows, x, nb, y, y_stride),
@@ -1076,6 +1111,7 @@ pub unsafe fn gemm_mmla<B: MmlaBlock>(
     let nb = x.len() / nv;
     let mut pk = vec![Packed::default(); pack_len(nv, nb)];
     mmla_pack(x, nv, &mut pk);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe { gemm_mmla_packed::<B>(w, row_bytes, rows, &pk, nv, nb, y, y_stride) }
 }
 
@@ -1087,6 +1123,7 @@ pub unsafe fn gemm_mmla<B: MmlaBlock>(
 pub unsafe fn q4_0_dot(w: &[u8], x: &[Groups32]) -> f32 {
     let nb = x.len();
     assert!(w.len() >= nb * 8 * Q4_0_BLOCK);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
@@ -1133,6 +1170,7 @@ pub unsafe fn q4_0_dot(w: &[u8], x: &[Groups32]) -> f32 {
 /// FEAT_DotProd. (w holds rows * row_bytes, row_bytes >= x.len() * 8 * Q4_0_BLOCK and y >= rows: all asserted.)
 #[target_feature(enable = "dotprod")]
 pub unsafe fn q4_0_dot_rows(w: &[u8], row_bytes: usize, rows: usize, x: &[Groups32], y: &mut [f32]) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe { q4_0_dot_rows_var(w, row_bytes, rows, x, y, 2, 0) }
 }
 
@@ -1155,6 +1193,7 @@ pub unsafe fn q4_0_dot_rows_var(
     assert!(row_bytes >= x.len() * 8 * Q4_0_BLOCK && w.len() >= rows * row_bytes && y.len() >= rows);
     assert!(r == 1 || r == 2 || r == 4);
     let rr = rows / r * r;
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r0 in (0..rr).step_by(r) {
             let (wp, yp) = (w.as_ptr().add(r0 * row_bytes), y.as_mut_ptr().add(r0));
@@ -1166,6 +1205,7 @@ pub unsafe fn q4_0_dot_rows_var(
         }
     }
     for r in rr..rows {
+        // SAFETY: within this function's contract (its # Safety section above)
         y[r] = unsafe { q4_0_dot(&w[r * row_bytes..], x) };
     }
 }
@@ -1183,9 +1223,13 @@ pub(crate) unsafe fn q4_0_scales(p: *const u8) -> (float32x4_t, float32x4_t) {
 }
 
 /// FCVTL of 4 fp16 values (raw bits) packed in a general register.
+///
+/// # Safety
+/// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
 #[inline]
 unsafe fn fcvtl_x(h: u64) -> float32x4_t {
     let o: float32x4_t;
+    // SAFETY: registers only, on the CPU features this function requires
     unsafe {
         asm!("fmov {o:d}, {h}", "fcvtl {o:v}.4s, {o:v}.4h", h = in(reg) h, o = out(vreg) o,
             options(pure, nomem, nostack));
@@ -1201,6 +1245,7 @@ unsafe fn fcvtl_x(h: u64) -> float32x4_t {
 #[target_feature(enable = "dotprod")]
 pub unsafe fn q4_0_dot_rows1(w: &[u8], row_bytes: usize, rows: usize, x: &[Groups32], y: &mut [f32]) {
     assert!(row_bytes >= x.len() * 8 * Q4_0_BLOCK && w.len() >= rows * row_bytes && y.len() >= rows);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let m15 = vdupq_n_u8(15);
         for (r, yr) in y[..rows].iter_mut().enumerate() {
@@ -1325,6 +1370,7 @@ pub const Q8_0_BLOCK: usize = 34;
 pub unsafe fn q8_0_dot_rows(w: &[u8], row_bytes: usize, rows: usize, x: &[Groups32], y: &mut [f32]) {
     assert!(row_bytes >= x.len() * 8 * Q8_0_BLOCK && w.len() >= rows * row_bytes && y.len() >= rows);
     let rr = rows / 2 * 2;
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r0 in (0..rr).step_by(2) {
             q8_0_dotr::<2>(w.as_ptr().add(r0 * row_bytes), row_bytes, x, y.as_mut_ptr().add(r0));
@@ -1400,6 +1446,7 @@ pub const Q4_1_BLOCK: usize = 20;
 pub unsafe fn q4_1_dot_rows(w: &[u8], row_bytes: usize, rows: usize, x: &[Groups32], y: &mut [f32]) {
     assert!(row_bytes >= x.len() * 8 * Q4_1_BLOCK && w.len() >= rows * row_bytes && y.len() >= rows);
     let rr = rows / 2 * 2;
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r0 in (0..rr).step_by(2) {
             q4_1_dotr::<1>(w.as_ptr().add(r0 * row_bytes), row_bytes, x, y.as_mut_ptr().add(r0));
@@ -1468,6 +1515,7 @@ pub unsafe fn q4_1_matmul(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe { dm_matmul(false, w, row_bytes, rows, x, nv, y, y_stride) }
 }
 
@@ -1494,6 +1542,7 @@ pub unsafe fn dm_matmul(
     let nb = x.len() / nv.max(1);
     let bs = if five { Q5_1_BLOCK } else { Q4_1_BLOCK };
     assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * 8 * bs && w.len() >= rows * row_bytes);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
@@ -1604,6 +1653,7 @@ pub unsafe fn q8_0_matmul(
 ) {
     let nb = x.len() / nv.max(1);
     assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * 8 * Q8_0_BLOCK && w.len() >= rows * row_bytes);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
@@ -1681,6 +1731,7 @@ pub unsafe fn q5_0_matmul(
 ) {
     let nb = x.len() / nv.max(1);
     assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * 8 * Q5_0_BLOCK && w.len() >= rows * row_bytes);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
@@ -1760,6 +1811,7 @@ const IQ4NL_LEVELS: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13,
 pub unsafe fn iq4nl_dot(w: &[u8], x: &[Groups32]) -> f32 {
     assert!(w.len() >= x.len() * 8 * Q4_0_BLOCK);
     let mut y = [0f32; 1];
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe { iq4nl_dotr::<1>(w.as_ptr(), 0, x, y.as_mut_ptr()) };
     y[0]
 }
@@ -1776,6 +1828,7 @@ pub unsafe fn iq4nl_dot_rows(w: &[u8], row_bytes: usize, rows: usize, x: &[Group
     assert!(row_bytes >= x.len() * 8 * Q4_0_BLOCK && w.len() >= rows * row_bytes && y.len() >= rows);
     assert!(r == 1 || r == 2 || r == 4);
     let rr = rows / r * r;
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r0 in (0..rr).step_by(r) {
             let (wp, yp) = (w.as_ptr().add(r0 * row_bytes), y.as_mut_ptr().add(r0));
@@ -1867,6 +1920,7 @@ pub unsafe fn q4_0_matmul(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe { q4_0_matmul_var(w, row_bytes, rows, x, nv, y, y_stride, 2, 2) }
 }
 
@@ -1891,6 +1945,7 @@ pub unsafe fn q4_0_matmul_var(
     let nb = x.len() / nv.max(1);
     assert!(nv > 0 && x.len() == nv * nb && row_bytes >= nb * 8 * Q4_0_BLOCK && w.len() >= rows * row_bytes);
     assert!((r == 1 || r == 2) && (2..=4).contains(&v));
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let mut r0 = 0;
         while r0 < rows {
@@ -1999,9 +2054,13 @@ unsafe fn q4_0_dotrv<const R: usize, const V: usize>(
 }
 
 /// FCVTN + FCVTN2: 8 f32 values rounded to fp16 bits (round to nearest even, as vcvt_f16_f32 and F16C's mode 0 do).
+///
+/// # Safety
+/// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
 #[inline]
 unsafe fn fcvtn8(lo: float32x4_t, hi: float32x4_t) -> uint16x8_t {
     let o: uint16x8_t;
+    // SAFETY: registers only, on the CPU features this function requires
     unsafe {
         asm!("fcvtn {o:v}.4h, {a:v}.4s", "fcvtn2 {o:v}.8h, {b:v}.4s", o = out(vreg) o, a = in(vreg) lo, b = in(vreg) hi,
             options(pure, nomem, nostack));
@@ -2010,9 +2069,13 @@ unsafe fn fcvtn8(lo: float32x4_t, hi: float32x4_t) -> uint16x8_t {
 }
 
 /// FCVTL2: the high 4 of 8 fp16 values, widened.
+///
+/// # Safety
+/// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
 #[inline]
 unsafe fn fcvtl2(h: uint16x8_t) -> float32x4_t {
     let o: float32x4_t;
+    // SAFETY: registers only, on the CPU features this function requires
     unsafe {
         asm!("fcvtl2 {o:v}.4s, {h:v}.8h", o = out(vreg) o, h = in(vreg) h, options(pure, nomem, nostack));
     }
@@ -2020,8 +2083,12 @@ unsafe fn fcvtl2(h: uint16x8_t) -> float32x4_t {
 }
 
 /// ((0+4) + (2+6)) + ((1+5) + (3+7)) over lanes 0-3 in a and 4-7 in b.
+///
+/// # Safety
+/// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
 #[inline]
 unsafe fn hsum4x2(a: float32x4_t, b: float32x4_t) -> f32 {
+    // SAFETY: registers only, on the CPU features this function requires
     unsafe {
         let s = vaddq_f32(a, b);
         let t = vadd_f32(vget_low_f32(s), vget_high_f32(s));
@@ -2197,6 +2264,7 @@ unsafe fn q6k_unpack(blk: *const u8, q: &mut [int8x16_t; 16]) {
 pub unsafe fn q6k_dot_rows(w: &[u8], row_bytes: usize, rows: usize, x: &[BlockQ8K], y: &mut [f32]) {
     assert!(row_bytes >= x.len() * Q6_K_BLOCK && w.len() >= rows * row_bytes && y.len() >= rows);
     // a row a pass: a block's 16 unpacked registers and the 16 activation registers fill the register file
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for i in 0..rows {
             q6k_dotr::<1>(w.as_ptr().add(i * row_bytes), row_bytes, x, y.as_mut_ptr().add(i));
@@ -2231,6 +2299,7 @@ pub unsafe fn q45k_matmul(
     let nb = x.len() / nv.max(1);
     let bs = if five { Q5_K_BLOCK } else { Q4_K_BLOCK };
     assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * bs && w.len() >= rows * row_bytes);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
@@ -2350,6 +2419,7 @@ pub unsafe fn q3k_matmul(
 ) {
     let nb = x.len() / nv.max(1);
     assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * crate::Q3_K_BLOCK && w.len() >= rows * row_bytes);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
@@ -2439,6 +2509,7 @@ pub unsafe fn iq4xs_matmul(
 ) {
     let nb = x.len() / nv.max(1);
     assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * crate::IQ4_XS_BLOCK && w.len() >= rows * row_bytes);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
@@ -2513,6 +2584,7 @@ pub unsafe fn iq3s_matmul(
 ) {
     let nb = x.len() / nv.max(1);
     assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * crate::IQ3_S_BLOCK && w.len() >= rows * row_bytes);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
@@ -2587,6 +2659,7 @@ unsafe fn iq3s_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize
 /// FEAT_DotProd; y[v * y_stride + r] must be writable for v < nv and r < rows. (The sizes are asserted.)
 #[target_feature(enable = "dotprod")]
 pub unsafe fn iq3s_lay_matmul(lay: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y: *mut f32, y_stride: usize) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe { lay_matmul_t::<21>(lay, rows, x, nv, y, y_stride) }
 }
 
@@ -2597,6 +2670,7 @@ pub unsafe fn iq3s_lay_matmul(lay: &[u8], rows: usize, x: &[BlockQ8K], nv: usize
 /// As iq3s_lay_matmul.
 #[target_feature(enable = "dotprod")]
 pub unsafe fn iq3xxs_lay_matmul(lay: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y: *mut f32, y_stride: usize) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe { lay_matmul_t::<18>(lay, rows, x, nv, y, y_stride) }
 }
 
@@ -2690,6 +2764,7 @@ pub unsafe fn iqg_matmul(
     assert!(
         nv >= 1 && x.len() == nv * nb && row_bytes >= nb * crate::iqg_block_bytes(ty) && w.len() >= rows * row_bytes
     );
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
@@ -2900,6 +2975,7 @@ pub unsafe fn gemm_iqg(
     y_stride: usize,
 ) {
     assert!(crate::iqg_covers(ty) || ty == 21 || ty == 23);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         match ty {
             21 => gemm_iqg_t::<21>(w, row_bytes, rows, pk, nv, nb, y, y_stride),
@@ -2932,6 +3008,7 @@ pub unsafe fn gemm_iq3s_lay(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe { gemm_iqg_t::<IQ3S_LAID>(lay, nb * IQ3S_LAY_BLOCK, rows, pk, nv, nb, y, y_stride) }
 }
 
@@ -2950,6 +3027,7 @@ pub unsafe fn gemm_iq3xxs_lay(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe { gemm_iqg_t::<IQ3XXS_LAID>(lay, nb * IQ3S_LAY_BLOCK, rows, pk, nv, nb, y, y_stride) }
 }
 
@@ -3093,6 +3171,7 @@ pub unsafe fn q6k_matmul(
 ) {
     let nb = x.len() / nv.max(1);
     assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * Q6_K_BLOCK && w.len() >= rows * row_bytes);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
@@ -3153,6 +3232,7 @@ pub unsafe fn iq4nl_matmul(
 ) {
     let nb = x.len() / nv.max(1);
     assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * 8 * Q4_0_BLOCK && w.len() >= rows * row_bytes);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
@@ -3228,6 +3308,7 @@ pub unsafe fn mxfp4_matmul(
 ) {
     let nb = x.len() / nv.max(1);
     assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * 8 * crate::MXFP4_BLOCK && w.len() >= rows * row_bytes);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
@@ -3342,6 +3423,7 @@ pub unsafe fn gemm_q6k(
     assert!(nv > 0 && rows.is_multiple_of(4) && row_bytes >= nb * Q6_K_BLOCK && pk.len() >= pack_q6_len(nv, nb));
     assert!(w.len() >= rows * row_bytes);
     let np = nv.div_ceil(2);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         // acc[p * 2 + t] is tile t (rows r0 + 2t and r0 + 2t + 1) of pair p, with the lanes [r_i v0, r_i v1, r_j v0,
         // r_j v1]
@@ -3508,6 +3590,7 @@ pub unsafe fn gemm_q45k(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         if five {
             gemm_q45k_t::<true>(w, row_bytes, rows, pk, nv, nb, y, y_stride)
@@ -3656,6 +3739,7 @@ pub unsafe fn gemm_q45k_lay(
     static MIN8: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::switches::num("TORC_KMM8_MIN").unwrap_or(8));
     let r8 = if nv >= *MIN8 { rows / 8 * 8 } else { 0 };
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let (rest, yr) = (&w[r8 / 4 * quad..], y.add(r8));
         match five {
@@ -3705,6 +3789,7 @@ pub unsafe fn q45k_lay_matmul(
             && x.len() == nv * nb
             && w.len() >= rows / 4 * nb * q45k_lay_bytes(five)
     );
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         match (five, nv) {
             (false, 1) => q45k_lay_pass::<false, 1>(w, rows, x, nb, y, y_stride),
@@ -3972,6 +4057,7 @@ unsafe fn q3_lay_ops(g0: *const u8, g: usize, t: usize) -> [int8x16_t; 2] {
 /// As for gemm_q6_lay, with q3k_lay4's layout.
 #[target_feature(enable = "i8mm")]
 pub unsafe fn gemm_q3_lay(w: &[u8], rows: usize, pk: &[PackedQ6], nv: usize, nb: usize, y: *mut f32, y_stride: usize) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe { gemm_lay16::<true>(w, rows, pk, nv, nb, y, y_stride) }
 }
 
@@ -3987,6 +4073,7 @@ pub unsafe fn gemm_q3_lay(w: &[u8], rows: usize, pk: &[PackedQ6], nv: usize, nb:
 /// y_stride + r, and nothing else touches those elements during the call.
 #[target_feature(enable = "i8mm")]
 pub unsafe fn gemm_q6_lay(w: &[u8], rows: usize, pk: &[PackedQ6], nv: usize, nb: usize, y: *mut f32, y_stride: usize) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe { gemm_lay16::<false>(w, rows, pk, nv, nb, y, y_stride) }
 }
 
@@ -4133,6 +4220,7 @@ pub unsafe fn q6_lay_matmul(w: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y:
             && x.len() == nv * nb
             && w.len() >= rows / 4 * nb * Q6_LAY_BYTES
     );
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         match nv {
             1 => q6_lay_pass::<1, false>(w, rows, x, nb, y, y_stride),
@@ -4156,6 +4244,7 @@ pub unsafe fn q3k_lay_matmul(w: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y
             && x.len() == nv * nb
             && w.len() >= rows / 4 * nb * Q3_LAY_BYTES
     );
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         match nv {
             1 => q6_lay_pass::<1, true>(w, rows, x, nb, y, y_stride),
@@ -4272,6 +4361,7 @@ unsafe fn f32_rows<const N: usize>(
     q_scale: f32,
     dim: usize,
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let alpha_v = vdupq_n_f32(alpha);
         let mut a = [[vdupq_n_f32(0.0); 4]; N];
@@ -4386,6 +4476,7 @@ unsafe fn sigma_rows<const N: usize>(
     c: &mut [f32],
     j0: usize,
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let folding = s.fold != 1.0;
         let fv = vdupq_n_f32(s.fold);

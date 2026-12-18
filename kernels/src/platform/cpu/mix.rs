@@ -533,9 +533,12 @@ pub mod neon {
     use core::arch::aarch64::*;
     use core::arch::asm;
 
+    /// # Safety
+    /// The CPU must have dotprod (the #[target_feature] below).
     #[inline]
     #[target_feature(enable = "dotprod")]
     unsafe fn sdot(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        // SAFETY: registers only, on the CPU features this function requires
         unsafe {
             asm!("sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b", acc = inout(vreg) acc, a = in(vreg) a, b = in(vreg) b,
                 options(pure, nomem, nostack));
@@ -559,8 +562,11 @@ pub mod neon {
         unsafe { hsum(blocks::<TY, ONE>(vdupq_n_f32(0.0), w, x)) }
     }
 
+    /// # Safety
+    /// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
     #[inline(always)]
     unsafe fn hsum(acc: float32x4_t) -> f32 {
+        // SAFETY: registers only, on the CPU features this function requires
         unsafe {
             let s = vpaddq_f32(acc, acc);
             vgetq_lane_f32(s, 0) + vgetq_lane_f32(s, 1)
@@ -609,6 +615,7 @@ pub mod neon {
     pub unsafe fn dot(ty: u32, w: &[u8], x: &[BlockX]) -> f32 {
         let bs = block_bytes(ty).expect("mixer type");
         assert!(w.len() >= bs * x.len());
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             match (ty, super::one_plane()) {
                 (Q8_0, false) => row::<Q8_0, false>(w.as_ptr(), x),
@@ -648,6 +655,7 @@ pub mod neon {
         let one = super::one_plane();
         const MAXP: usize = 256;
         if kb > 0 && kb < nb && (r1 - r0) * nv <= MAXP {
+            // SAFETY: within this function's contract (its # Safety section above)
             unsafe {
                 let mut acc = [vdupq_n_f32(0.0); MAXP];
                 let mut b0 = 0;
@@ -676,6 +684,7 @@ pub mod neon {
             }
             return;
         }
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             for r in r0..r1 {
                 let p = w.as_ptr().add(r * rb);
@@ -804,6 +813,7 @@ pub mod neon {
     ) {
         let nr = r1 - r0;
         if nv < 2 || nr < 2 {
+            // SAFETY: within this function's contract (its # Safety section above)
             return unsafe { rows(ty, w, rb, r0, r1, x, nb, nv, y, ys, kb) };
         }
         let bs = block_bytes(ty).expect("mixer type");
@@ -815,6 +825,7 @@ pub mod neon {
         // the accumulators of a group of row pairs (4 per row pair and vector pair)
         const MAXQ: usize = 1024;
         let gp = (MAXQ / (4 * nvp)).max(1);
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             let z = vdupq_n_s32(0);
             let mut acc = [vdupq_n_f32(0.0); MAXQ];

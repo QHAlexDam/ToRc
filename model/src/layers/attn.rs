@@ -1098,6 +1098,7 @@ unsafe fn attn_prep_row(
         norm_rope(h, v, &ly.q_norm, n_rot, cs, sn);
     }
     let _ = nkv;
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe { kv_prep_row(h, ly, kv, cs, sn, kk, vv) }
 }
 
@@ -1113,6 +1114,7 @@ unsafe fn kv_prep_row(h: &Hparams, ly: &AttnLayer, kv: &KvRow, cs: &[f32], sn: &
         norm_rope(h, k, &ly.k_norm, n_rot, cs, sn);
         let at = (hh * kv.cap + kv.pos) * kv.hd;
         let sc = hh * kv.cap + kv.pos;
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             match kv.fmt {
                 KvFmt::I8 => {

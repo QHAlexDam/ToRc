@@ -275,11 +275,13 @@ unsafe fn arena_free(base: *mut u8, bytes: usize, large: bool) {
     #[cfg(windows)]
     if large {
         const MEM_RELEASE: u32 = 0x8000;
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe { win::VirtualFree(base as *mut std::ffi::c_void, 0, MEM_RELEASE) };
         return;
     }
     let _ = large;
     if let Ok(layout) = std::alloc::Layout::from_size_align(bytes, ALIGN) {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe { std::alloc::dealloc(base, layout) };
     }
 }

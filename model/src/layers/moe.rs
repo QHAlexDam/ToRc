@@ -63,6 +63,7 @@ impl<'a> Mat<'a> {
         let (chunk, rb) = (self.chunk_rows(), self.data.len() / self.rows);
         let r0 = i * chunk;
         let n = chunk.min(self.rows - r0);
+        // SAFETY: within this function's contract (its # Safety section above)
         let ys = unsafe { y.slice(r0, n) };
         dot_rows(self.ty, &self.data[r0 * rb..(r0 + n) * rb], rb, x, ys);
     }
@@ -534,6 +535,7 @@ unsafe fn dot_multi_rows(
     if !pkk.is_empty() && matches!(ty, 12 | 13) {
         let r4 = rows / 4 * 4;
         let nb = x.len() / nv;
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             if r4 > 0 {
                 // a laid-out copy of these rows (TORC_KLAY=1) goes through gemm_q45k_lay, with the same bits
@@ -566,6 +568,7 @@ unsafe fn dot_multi_rows(
         && q4x4(ty, nv)
         && let Some(rp) = crate::repack::find(&w[..rows * row_bytes], rows)
     {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe { kernels::neon::gemm_q4x4(rp, rows, pk, nv, x.len() / nv, y, y_stride) };
         return;
     }
@@ -575,6 +578,7 @@ unsafe fn dot_multi_rows(
         && std::arch::is_aarch64_feature_detected!("dotprod")
         && let Some(rp) = crate::repack::find(&w[..rows * row_bytes], rows)
     {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe { kernels::neon::q4x4_matmul(rp, rows, x.g, nv, y, y_stride) };
         return;
     }
@@ -593,8 +597,10 @@ unsafe fn dot_multi_rows(
             std::arch::is_aarch64_feature_detected!("i8mm") && std::arch::is_aarch64_feature_detected!("dotprod")
         });
         if *OURS && x.len() / nv <= kernels::neon_mm::MAX_NB {
+            // SAFETY: within this function's contract (its # Safety section above)
             unsafe { kernels::neon_mm::q4_0_rows_multi(w, row_bytes, rows, x.g, nv, y, y_stride) };
         } else {
+            // SAFETY: within this function's contract (its # Safety section above)
             unsafe { rest_multi(ty, w, row_bytes, rows, x, nv, y, y_stride) };
         }
         return;
@@ -609,6 +615,7 @@ unsafe fn dot_multi_rows(
             .flatten()
     {
         let (r4, nb) = (rows / 4 * 4, x.len() / nv);
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             kernels::neon::gemm_q3_lay(lay, r4, pk6, nv, nb, y, y_stride);
             if r4 < rows {
@@ -622,6 +629,7 @@ unsafe fn dot_multi_rows(
     #[cfg(target_arch = "aarch64")]
     if !pk6.is_empty() && (kernels::iqg_covers(ty) || ty == 21 || ty == 23) {
         let (r4, nb) = (rows / 4 * 4, x.len() / nv);
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             if r4 > 0 {
                 // a nibble copy of IQ3_S or IQ3_XXS rows (repack::iq3_nibbles) goes through gemm_iq3s_lay /
@@ -645,6 +653,7 @@ unsafe fn dot_multi_rows(
     if !pk6.is_empty() && ty == 14 {
         let r4 = rows / 4 * 4;
         let nb = x.len() / nv;
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             if r4 > 0 {
                 // a laid-out copy of these rows (TORC_KLAY=1) goes through gemm_q6_lay, with the same bits
@@ -663,6 +672,7 @@ unsafe fn dot_multi_rows(
     if !pk.is_empty() && (ty == kernels::GGML_Q4_0 || matches!(ty, 3 | 6 | 7 | 8 | 20 | 39)) {
         let r4 = rows / 4 * 4;
         let nb = x.len() / nv;
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             if r4 > 0 {
                 let w4 = &w[..r4 * row_bytes];
@@ -699,6 +709,7 @@ unsafe fn dot_multi_rows(
             crate::switches::num("TORC_DOTN").unwrap_or(3)
         });
         if ty == kernels::GGML_Q4_0 && nv >= 2 && nv <= *DOTN {
+            // SAFETY: within this function's contract (its # Safety section above)
             unsafe { kernels::neon::q4_0_matmul(w, row_bytes, rows, x.g, nv, y, y_stride) };
             return;
         }
@@ -735,6 +746,7 @@ unsafe fn dot_multi_rows(
     #[cfg(target_arch = "aarch64")]
     if ty == kernels::GGML_Q4_0 && nv >= 16 && std::arch::is_aarch64_feature_detected!("dotprod") {
         let r4 = rows / 4 * 4;
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             if r4 > 0 {
                 kernels::neon::q4_0_gemm4(&w[..r4 * row_bytes], row_bytes, r4, x.g, nv, y, y_stride);
@@ -954,6 +966,7 @@ unsafe fn rest_multi(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     if !unsafe { native_multi(ty, w, row_bytes, rows, x, nv, y, y_stride) } {
         panic!("ggml type {ty}: no kernel for it on this CPU");
     }
@@ -1408,9 +1421,12 @@ pub fn dot_router_n<const T: usize>(w: &[u16], x: [&[f32]; T]) -> [f32; T] {
     use core::arch::aarch64::*;
     // FCVTL / FCVTL2: 8 fp16 values (as raw bits) widened exactly to two f32 x 4 vectors (float16x8_t is unstable in
     // core::arch)
+    /// # Safety
+    /// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
     #[inline(always)]
     unsafe fn widen8(h: uint16x8_t) -> [float32x4_t; 2] {
         let (lo, hi): (float32x4_t, float32x4_t);
+        // SAFETY: registers only, on the CPU features this function requires
         unsafe {
             core::arch::asm!("fcvtl {l:v}.4s, {h:v}.4h", "fcvtl2 {u:v}.4s, {h:v}.8h", l = out(vreg) lo, u = out(vreg) hi,
                 h = in(vreg) h, options(pure, nomem, nostack));

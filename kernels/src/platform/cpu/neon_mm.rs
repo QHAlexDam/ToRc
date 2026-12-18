@@ -97,8 +97,11 @@ unsafe fn accumulate(
     }
 }
 
+/// # Safety
+/// None beyond its arguments: it works on registers only (unsafe for the intrinsics it calls).
 #[inline(always)]
 unsafe fn fold(a: float32x4_t, b: float32x4_t) -> f32 {
+    // SAFETY: registers only, on the CPU features this function requires
     unsafe {
         let s = vaddq_f32(a, b);
         let t = vadd_f32(vget_low_f32(s), vget_high_f32(s));
@@ -206,6 +209,7 @@ pub unsafe fn q4_0_rows_multi(
         let xb = [&mut xb0[..nb * 32], &mut xb1[..nb * 32]];
         let r2 = rows / 2 * 2;
         let mut v = 0;
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             while nv >= 2 && rows >= 2 && v + 1 < nv {
                 let four = v + 3 < nv;

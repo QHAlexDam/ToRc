@@ -98,8 +98,8 @@ mod win {
         const TOKEN_QUERY: u32 = 0x8;
         const SE_PRIVILEGE_ENABLED: u32 = 2;
         let name: Vec<u16> = "SeLockMemoryPrivilege".encode_utf16().chain([0]).collect();
-        // SAFETY: Win32 calls on this process's own token, with locals that outlive each call; the token handle is closed
-        // after use, and the early return comes before there is one
+        // SAFETY: Win32 calls on this process's own token, with locals that outlive each call; the token handle is
+        // closed after use, and the early return comes before there is one
         unsafe {
             let mut tok = std::ptr::null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok) == 0 {

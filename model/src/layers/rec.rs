@@ -936,7 +936,8 @@ fn rec_core(
             // copy on first write: the rows' base goes into the tip, then their steps run there
             m.copy_from_slice(src);
         }
-        // SAFETY: the convolution's n rows of cc channels are complete (stage 1 ran before this stage) and only read now
+        // SAFETY: the convolution's n rows of cc channels are complete (stage 1 ran before this stage) and only read
+        // now
         let cv = unsafe { std::slice::from_raw_parts(cp.at(0), n * cc) };
         let mut t0 = 0;
         if ly.kda && !f32s {

@@ -58,7 +58,8 @@ fn main() {
         let mut o =
             Overlapped { internal: 0, internal_high: 0, offset: at as u32, offset_high: (at >> 32) as u32, event: ev };
         let t = std::time::Instant::now();
-        // SAFETY: buf holds `bytes` (VirtualAlloc above), and o outlives the read: it is waited for below before the next one
+        // SAFETY: buf holds `bytes` (VirtualAlloc above), and o outlives the read: it is waited for below before the
+        // next one
         let ok = unsafe { ReadFile(h, buf, bytes, std::ptr::null_mut(), &mut o) };
         let c = t.elapsed().as_secs_f64();
         if ok != 0 {

@@ -503,7 +503,8 @@ fn attention(qkv: &[f32], att: &mut [f32], n: usize, d: usize, n_head: usize, nt
             }
             let rows = &mut sc[s0 * QB..(s0 + KB) * QB];
             if fused {
-                // SAFETY: qt is d * QB, kb KB * d and rows KB * QB (all made so above); fused means the CPU has what the kernel needs
+                // SAFETY: qt is d * QB, kb KB * d and rows KB * QB (all made so above); fused means the CPU has what
+                // the kernel needs
                 unsafe { score_tile(&qt, &kb, rows, d, scale) };
                 for k in 0..kn {
                     let row = &rows[k * QB..k * QB + QB];
@@ -555,8 +556,8 @@ fn attention(qkv: &[f32], att: &mut [f32], n: usize, d: usize, n_head: usize, nt
                     row[t] *= inv[t];
                 }
             }
-            // SAFETY: sc is (ntok + KB) * QB and acc d * QB (made so above), qkv holds ntok rows of 3 n (asserted at the top) with
-            // o + d <= n; fused as for score_tile
+            // SAFETY: sc is (ntok + KB) * QB and acc d * QB (made so above), qkv holds ntok rows of 3 n (asserted at
+            // the top) with o + d <= n; fused as for score_tile
             unsafe { value_tile(qkv, &sc, &mut acc, o, n, d, ntok) };
         } else {
             let mut vb = vec![0.0f32; KB * d];

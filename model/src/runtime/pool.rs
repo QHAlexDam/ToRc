@@ -93,7 +93,8 @@ fn fast_cores() -> Option<Vec<Vec<i32>>> {
         }
         let mut buf = vec![0u64; (len as usize).div_ceil(8)];
         let b = buf.as_mut_ptr().cast::<u8>();
-        // SAFETY: b is buf, at least len bytes (len rounded up to whole u64s); a call that would need more fails instead
+        // SAFETY: b is buf, at least len bytes (len rounded up to whole u64s); a call that would need more fails
+        // instead
         if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, b, &mut len) } == 0 {
             return None;
         }

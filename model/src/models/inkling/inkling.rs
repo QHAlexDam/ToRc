@@ -1427,7 +1427,7 @@ impl Ink {
                     }
                 }
             } else {
-                return err("npu: the hot experts' graph failed");
+                return err(format!("npu: the hot experts' graph failed; this pass fails{}", crate::npu::after_fail()));
             }
         }
         lap.lap(7);

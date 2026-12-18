@@ -656,7 +656,7 @@ impl Npu {
         };
         self.wait_s += t0.elapsed().as_secs_f64();
         if !synced {
-            // nothing to read: the graph did not run (its outputs are not written; the caller does the work itself)
+            // nothing to read: the graph did not run (its outputs are not written, so the caller must not read them)
             // SAFETY: the graph's context, no longer in flight
             unsafe { (self.g.f.ggml_free)(self.gctx) };
             self.gctx = std::ptr::null_mut();
@@ -736,7 +736,7 @@ impl Npu {
     /// Marks the session as not to be used again: a call into ggml threw (msg is its message). Said once.
     fn fail(&mut self, msg: String) {
         if self.broken.is_none() {
-            eprintln!("npu: stopped using the NPU, the CPU does its work from here: {msg}");
+            eprintln!("npu: stopped using the NPU (the work already on it fails; later work goes to the CPU): {msg}");
             self.broken = Some(msg);
         }
     }

@@ -2506,7 +2506,7 @@ fn moe_tokens_jobs(
     let mut helper = Helper(None);
     let on_npu = if groups.is_empty() {
         false
-    } else if npu_async() && !ffns.is_empty() {
+    } else if npu_async() && !ffns.is_empty() && crate::npu::usable() {
         struct Send2(Vec<crate::npu::Ffn>);
         // SAFETY: the pointers stay valid until the helper is joined (Helper joins when dropped, before the buffers go
         // away)
@@ -2750,10 +2750,10 @@ fn moe_tokens_jobs(
         if let Some(h) = helper.0.take()
             && !h.join().unwrap_or(false)
         {
-            return err("npu: the hot experts could not be started");
+            return err(format!("npu: the hot experts could not be started; this pass fails{}", crate::npu::after_fail()));
         }
         if !crate::npu::finish() {
-            return err("npu: the shared and hot experts failed");
+            return err(format!("npu: the shared and hot experts failed; this pass fails{}", crate::npu::after_fail()));
         }
         if let (Some(s), Some(_)) = (side, side_ffn) {
             s.done.set(true);

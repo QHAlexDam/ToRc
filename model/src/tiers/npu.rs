@@ -670,6 +670,10 @@ mod imp {
         TIER.get().is_some()
     }
 
+    pub fn usable() -> bool {
+        TIER.get().is_some_and(|t| t.lock().unwrap().npu.broken().is_none())
+    }
+
     /// The hot experts a layer the tier was asked for (load), whatever it ended up with.
     pub static HOT_ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -780,6 +784,9 @@ mod imp {
         None
     }
     pub fn up() -> bool {
+        false
+    }
+    pub fn usable() -> bool {
         false
     }
     pub fn hot_asked() -> usize {
@@ -913,6 +920,17 @@ pub fn geglu() -> bool {
 /// Whether the tier is up (loaded, with its dense products uploaded).
 pub fn up() -> bool {
     imp::up()
+}
+
+/// Whether the tier is up and its session still usable: a call into the NPU that threw at run time stops it for good
+/// (the CPU does the work from then on).
+pub fn usable() -> bool {
+    imp::usable()
+}
+
+/// The end of a pass's error after the NPU's part of it failed: what happens to the passes after it.
+pub fn after_fail() -> &'static str {
+    if usable() { "; the NPU is tried again on the next pass" } else { "; the CPU does the NPU's work from the next pass" }
 }
 
 /// (seconds waited for the NPU, graphs run), when the tier is up.

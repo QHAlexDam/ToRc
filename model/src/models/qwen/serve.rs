@@ -1074,9 +1074,10 @@ impl Engine {
             };
             t = match r {
                 Ok(nt) => nt,
-                // a link error mid-reply (a drop, or a read that timed out, TORC_PIPE_TIMEOUT): up to 3 times a reply,
-                // reconnect and read the reply so far again from the prompt's mark, then go on with plain decode
-                Err(e) if dr.is_none() && self.m.piped() && resumes < 3 => {
+                // a link error mid-reply (a drop, a read that timed out, TORC_PIPE_TIMEOUT, or a frame that failed its
+                // check): up to 3 times a reply, reconnect and read the reply so far again from the prompt's mark, then
+                // go on with plain decode
+                Err(e) if self.m.piped() && resumes < 3 => {
                     resumes += 1;
                     eprintln!(
                         "torc-server: reply {rn}: {e}; reconnecting, the reply goes on from token {n} (try {resumes} \
@@ -1090,9 +1091,19 @@ impl Engine {
                             q.hit, q.tried
                         );
                     }
+                    // drafts checked as a block: the step fails in its pass's check (mtp_next), after the pass before
+                    // it was committed to `seen` and before t was, so t is read again; the drafts stop here
+                    let drafted = dr.take().is_some_and(|d| {
+                        eprintln!(
+                            "torc-server: reply {rn}: {} of {} drafts kept in {} passes before the drop; plain decode \
+                            from here",
+                            d.accepted, d.drafted, d.passes
+                        );
+                        true
+                    });
                     // t is in `seen` already when the step failed after its pass came back (ps_next's send of the
                     // next token): it must not be read twice
-                    let committed = self.seen.len() > seen0;
+                    let committed = !drafted && self.seen.len() > seen0;
                     self.reply_resume(t, committed, &mut one)?;
                     sp.pick(&one)
                 }

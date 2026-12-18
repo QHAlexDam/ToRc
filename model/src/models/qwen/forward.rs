@@ -1791,7 +1791,6 @@ impl Model {
         v
     }
 
-
     /// This machine's layers l0..l1 at positions 0..npos, with everything a sequence carries there, as bytes: the
     /// layers' states (layer_state_bytes), the n-gram ring (with a u32 flag first) and, with `mtp`, the MTP block's
     /// cache (also flagged; its noted ids are made again from every prompt). Used for a server's saved system prompt

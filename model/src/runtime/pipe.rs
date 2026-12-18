@@ -1711,7 +1711,8 @@ fn serve_conn<M: Worker>(
                             let mut f = Vec::with_capacity(12 + b.len());
                             f.extend((b.len() as u32).to_le_bytes());
                             f.extend_from_slice(b);
-                            tx.send(s.seal(Frame::new(f))).map_err(|_| std::io::Error::other("the state frames' writer stopped"))
+                            tx.send(s.seal(Frame::new(f)))
+                                .map_err(|_| std::io::Error::other("the state frames' writer stopped"))
                         };
                         m.hc_back(&tokens, pos0, l0, res, want, &mut early)
                     };

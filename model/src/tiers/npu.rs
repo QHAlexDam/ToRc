@@ -930,7 +930,11 @@ pub fn usable() -> bool {
 
 /// The end of a pass's error after the NPU's part of it failed: what happens to the passes after it.
 pub fn after_fail() -> &'static str {
-    if usable() { "; the NPU is tried again on the next pass" } else { "; the CPU does the NPU's work from the next pass" }
+    if usable() {
+        "; the NPU is tried again on the next pass"
+    } else {
+        "; the CPU does the NPU's work from the next pass"
+    }
 }
 
 /// (seconds waited for the NPU, graphs run), when the tier is up.

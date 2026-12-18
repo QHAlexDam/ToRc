@@ -548,7 +548,11 @@ pub mod neon {
 
     /// fp16 to fp32 (FCVTL, base Advanced SIMD; exact, as f16_to_f32 is).
     #[inline]
+    ///
+    /// # Safety
+    /// p points at 2 readable bytes.
     unsafe fn h2f(p: *const u8) -> f32 {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             let h = vdup_n_u16(u16::from_le_bytes([*p, *p.add(1)]));
             let o: float32x4_t;
@@ -558,7 +562,11 @@ pub mod neon {
     }
 
     #[inline(always)]
+    ///
+    /// # Safety
+    /// As for blocks.
     unsafe fn row<const TY: u32, const ONE: bool>(w: *const u8, x: &[BlockX]) -> f32 {
+        // SAFETY: within this function's contract (its # Safety section above), which is blocks'
         unsafe { hsum(blocks::<TY, ONE>(vdupq_n_f32(0.0), w, x)) }
     }
 
@@ -576,7 +584,11 @@ pub mod neon {
     /// Adds a row's blocks x (with the row's bytes from w) into the row's accumulator acc, so a row done in pieces
     /// gives the bits of the whole row. ONE: the first plane only (super::one_plane).
     #[inline(always)]
+    ///
+    /// # Safety
+    /// The CPU has FEAT_DotProd, and w points at the row's x.len() whole blocks of type TY.
     unsafe fn blocks<const TY: u32, const ONE: bool>(mut acc: float32x4_t, w: *const u8, x: &[BlockX]) -> float32x4_t {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             let bs = if TY == Q8_0 { 34 } else { 18 };
             let kv = vld1q_s8(KVALUES_IQ4NL.as_ptr());
@@ -750,7 +762,11 @@ pub mod neon {
 
     /// A block's 32 weights as two int8x16 (0-15, 16-31), as `blocks` reads them.
     #[inline(always)]
+    ///
+    /// # Safety
+    /// p points at one whole block of type TY.
     unsafe fn weights<const TY: u32>(p: *const u8) -> (int8x16_t, int8x16_t) {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             if TY == Q8_0 {
                 (vld1q_s8(p.add(2) as *const i8), vld1q_s8(p.add(18) as *const i8))
@@ -765,7 +781,11 @@ pub mod neon {
     /// The SMMLA operands of one block of rows ra and rb: g[l] = ra's lane-l eight values, then rb's (values 4l..4l+3
     /// and 16+4l..16+4l+3, the 8 that SDOT adds into lane l in `blocks`).
     #[inline(always)]
+    ///
+    /// # Safety
+    /// pa and pb each point at one whole block of type ty.
     unsafe fn pair_weights(ty: u32, pa: *const u8, pb: *const u8) -> [int8x16_t; 4] {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             let ((a0, a1), (c0, c1)) = if ty == Q8_0 {
                 (weights::<Q8_0>(pa), weights::<Q8_0>(pb))

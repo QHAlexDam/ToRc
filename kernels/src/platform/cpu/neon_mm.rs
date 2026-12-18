@@ -15,7 +15,13 @@ pub const MAX_NB: usize = 32;
 
 /// The activations of vectors a and b arranged for SMMLA: for each block of 32, four groups of 16 bytes, 8 from a and
 /// then the same 8 from b, for weights 0-7, 16-23, 8-15 and 24-31 (the order the 4-bit blocks unpack in).
+///
+/// # Safety
+/// None beyond its arguments: a and b are indexed with checks, and xi's room is asserted.
 unsafe fn interleave(a: &[Groups32], b: &[Groups32], nb: usize, xi: &mut [i8]) {
+    assert!(xi.len() >= nb * 512);
+    // SAFETY: the loads read 32 * k..32 * k + 32 (k < 8) of a group's 256-byte qs, and the stores write
+    // (s * 8 + k) * 64..+ 64 with s < nb, inside xi (asserted)
     unsafe {
         for s in 0..nb {
             for k in 0..8 {
@@ -51,7 +57,11 @@ fn bias(a: &[Groups32], b: &[Groups32], nb: usize, xb: &mut [i32]) {
 
 /// A block's two rows' nibbles as SMMLA's four operands.
 #[inline(always)]
+///
+/// # Safety
+/// q0p and q1p each point at 16 readable bytes.
 unsafe fn operands(q0p: *const u8, q1p: *const u8) -> [int8x16_t; 4] {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let m4 = vdupq_n_u8(15);
         let q0 = vreinterpretq_u64_u8(vld1q_u8(q0p));
@@ -70,6 +80,9 @@ unsafe fn operands(q0p: *const u8, q1p: *const u8) -> [int8x16_t; 4] {
 /// The eight blocks' dot products for a group of 256 (s[k] = [r0v0 r0v1 r1v0 r1v1]) into acc[pair][half], where lane k
 /// of a half is block k (0-3) or 4 + k: fma(d_w x g.d, dot, acc). Pairs 0-3 are r0v0, r0v1, r1v0 and r1v1.
 #[inline(always)]
+///
+/// # Safety
+/// None beyond its arguments: it works on registers and the arrays it is given.
 unsafe fn accumulate(
     s: &[int32x4_t; 8],
     d0: [float32x4_t; 2],
@@ -78,6 +91,7 @@ unsafe fn accumulate(
     xb: [float32x4_t; 2],
     acc: &mut [[float32x4_t; 2]; 4],
 ) {
+    // SAFETY: registers only, on the arrays it was given
     unsafe {
         for h in 0..2 {
             let q = &s[4 * h..4 * h + 4];
@@ -119,6 +133,10 @@ fn group_scales(x: &Groups32) -> [float32x4_t; 2] {
 /// r1v1 of pair u.
 #[inline]
 #[target_feature(enable = "i8mm")]
+///
+/// # Safety
+/// The CPU has FEAT_I8MM; w0 and w1 each point at a row of nb * 8 Q4_0 blocks; for each pair u < U, v[2u] and
+/// v[2u + 1] hold nb groups, xi[u] their interleave (nb * 512 bytes) and xb[u] their bias (nb * 32 values).
 unsafe fn rows2<const U: usize>(
     w0: *const u8,
     w1: *const u8,
@@ -128,6 +146,7 @@ unsafe fn rows2<const U: usize>(
     nb: usize,
     out: &mut [f32; 8],
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let mut acc = [[[vdupq_n_f32(0.0); 2]; 4]; U];
         for s in 0..nb {

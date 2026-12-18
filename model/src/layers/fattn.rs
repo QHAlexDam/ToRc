@@ -484,6 +484,10 @@ mod fast {
         /// kernels take of the same rows: lanes hold one (slot, position) each and only whole-hd accumulation
         /// happens inside. `sums` holds one row per position (its first np x 2 are written).
         #[target_feature(enable = "dotprod,i8mm")]
+        ///
+        /// # Safety
+        /// The CPU has FEAT_DotProd and FEAT_I8MM; kp holds np pairs of hd x 2 bytes packed by pack8, hp and lp hold the
+        /// queries packed the same way, and sums has a row for every position the pairs score (np x 2).
         pub(super) unsafe fn dots_packed<const NS: usize>(
             kp: &[i8],
             hp: &[i8],
@@ -492,6 +496,7 @@ mod fast {
             hd: usize,
             sums: &mut [[i32; NS]],
         ) {
+            // SAFETY: within this function's contract (its # Safety section above)
             unsafe {
                 let d8 = hd / 8;
                 // slot pairs in use (NS <= 8); the registers are always the four the packs hold
@@ -546,12 +551,16 @@ mod fast {
         }
 
         #[target_feature(enable = "dotprod,i8mm")]
+        ///
+        /// # Safety
+        /// The CPU has FEAT_DotProd and FEAT_I8MM, and k points at hd readable values (hd <= HD_MAX, a multiple of 16).
         pub(super) unsafe fn dots<const NS: usize>(
             k: *const i8,
             hi: &[[i8; HD_MAX]; NS],
             lo: &[[u8; HD_MAX]; NS],
             hd: usize,
         ) -> [i32; NS] {
+            // SAFETY: within this function's contract (its # Safety section above)
             unsafe {
                 let mut ah = [vdupq_n_s32(0); NS];
                 let mut al = [vdupq_n_s32(0); NS];
@@ -2252,6 +2261,8 @@ mod neon {
 
     /// A cache number type: eight of them at p, as two registers of four floats (exact).
     pub(super) trait Row: Copy {
+        /// # Safety
+        /// p points at 8 readable values of this type.
         unsafe fn row8(p: *const Self) -> (float32x4_t, float32x4_t);
     }
     /// An f32 copy of an int8 or int16 cache (each number is its exact conversion), so there is nothing to convert. A
@@ -2259,6 +2270,7 @@ mod neon {
     impl Row for f32 {
         #[inline(always)]
         unsafe fn row8(p: *const f32) -> (float32x4_t, float32x4_t) {
+            // SAFETY: the trait's contract: p points at 8 readable f32s
             unsafe { (vld1q_f32(p), vld1q_f32(p.add(4))) }
         }
     }
@@ -2432,6 +2444,7 @@ mod neon {
     impl Row for i8 {
         #[inline(always)]
         unsafe fn row8(p: *const i8) -> (float32x4_t, float32x4_t) {
+            // SAFETY: the trait's contract: p points at 8 readable i8s
             unsafe {
                 let x = vmovl_s8(vld1_s8(p));
                 (vcvtq_f32_s32(vmovl_s16(vget_low_s16(x))), vcvtq_f32_s32(vmovl_high_s16(x)))
@@ -2441,6 +2454,7 @@ mod neon {
     impl Row for i16 {
         #[inline(always)]
         unsafe fn row8(p: *const i16) -> (float32x4_t, float32x4_t) {
+            // SAFETY: the trait's contract: p points at 8 readable i16s
             unsafe {
                 let x = vld1q_s16(p);
                 (vcvtq_f32_s32(vmovl_s16(vget_low_s16(x))), vcvtq_f32_s32(vmovl_high_s16(x)))
@@ -2489,6 +2503,10 @@ mod neon {
     }
 
     #[inline(always)]
+    ///
+    /// # Safety
+    /// k points at nt rows of hd values (hd a multiple of 8) and ks holds nt scales; each qs[s] points at hd readable
+    /// f32s; sc is valid for writes at s * PAGE + t for every s < NS and t < nt.
     pub(super) unsafe fn scores_rows<const NS: usize, E: Row>(
         k: *const E,
         ks: &[f32],
@@ -2498,6 +2516,7 @@ mod neon {
         qs: [*const f32; NS],
         sc: *mut f32,
     ) {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             for t in 0..nt {
                 let r = k.add(t * hd);
@@ -2524,6 +2543,9 @@ mod neon {
     /// loaded once for both positions. Each (position, slot) uses the same lanes and order, so the bits are the same. A
     /// trial (bench_parts).
     #[inline(always)]
+    ///
+    /// # Safety
+    /// As for scores_rows.
     pub(super) unsafe fn scores_rows2<const NS: usize, E: Row>(
         k: *const E,
         ks: &[f32],
@@ -2533,6 +2555,7 @@ mod neon {
         qs: [*const f32; NS],
         sc: *mut f32,
     ) {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             let mut t = 0;
             while t + 2 <= nt {
@@ -2607,6 +2630,9 @@ mod neon {
     }
 
     #[inline(always)]
+    ///
+    /// # Safety
+    /// As for values_rows_from.
     pub(super) unsafe fn values_rows<const NS: usize, E: Row>(
         v: *const E,
         nt: usize,
@@ -2614,6 +2640,7 @@ mod neon {
         w: *const f32,
         out: [*mut f32; NS],
     ) {
+        // SAFETY: within this function's contract (its # Safety section above), which is values_rows_from's
         unsafe { values_rows_from::<NS, E, false>(v, nt, hd, w, out) }
     }
 
@@ -2621,6 +2648,10 @@ mod neon {
     /// go through in several runs (in position order) with the same bits as one pass: the chains are the same fmas in
     /// the same order, and a position left out has weight 0, whose fma would have left the sum as it was.
     #[inline(always)]
+    ///
+    /// # Safety
+    /// v points at nt rows of hd values (hd a multiple of 8); w is valid for reads at s * PAGE + t for every s < NS and
+    /// t < nt; each out[s] is valid for reads and writes of hd f32s, and nothing else touches them during the call.
     pub(super) unsafe fn values_rows_from<const NS: usize, E: Row, const FROM: bool>(
         v: *const E,
         nt: usize,
@@ -2628,6 +2659,7 @@ mod neon {
         w: *const f32,
         out: [*mut f32; NS],
     ) {
+        // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             let mut i = 0;
             while i < hd {

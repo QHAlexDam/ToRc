@@ -209,6 +209,7 @@ impl MmlaBlock for Q41 {
     const MIN: bool = true;
     #[inline]
     unsafe fn load(p: *const u8) -> (int8x16_t, int8x16_t) {
+        // SAFETY: the trait's contract: p is valid for SIZE (Q4_1's 20) bytes, and the loads read p + 4..p + 20
         unsafe {
             let q = vld1q_u8(p.add(4));
             (vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(15))), vreinterpretq_s8_u8(vshrq_n_u8::<4>(q)))
@@ -219,7 +220,11 @@ impl MmlaBlock for Q41 {
 /// A Q5 block's 32 five-bit values, weights 0-15 and 16-31: the nibbles at p + nib with the fifth bits (bit l of the
 /// u32 at p + qh for weight l) over them, as q5_0_dotv makes them.
 #[inline]
+///
+/// # Safety
+/// p must be valid for qh + 4 bytes and for nib + 16 bytes.
 unsafe fn q5_values(p: *const u8, qh: usize, nib: usize) -> (uint8x16_t, uint8x16_t) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         const SPREAD: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
         const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
@@ -241,6 +246,7 @@ impl MmlaBlock for Q50 {
     const BIAS: bool = false;
     #[inline]
     unsafe fn load(p: *const u8) -> (int8x16_t, int8x16_t) {
+        // SAFETY: the trait's contract: p is valid for SIZE (Q5_0's 22) bytes, which q5_values reads (2..6, 6..22)
         unsafe {
             let (lo, hi) = q5_values(p, 2, 6);
             let sixteen = vdupq_n_u8(16);
@@ -258,6 +264,7 @@ impl MmlaBlock for Q51 {
     const MIN: bool = true;
     #[inline]
     unsafe fn load(p: *const u8) -> (int8x16_t, int8x16_t) {
+        // SAFETY: the trait's contract: p is valid for SIZE (Q5_1's 24) bytes, which q5_values reads (4..8, 8..24)
         unsafe {
             let (lo, hi) = q5_values(p, 4, 8);
             (vreinterpretq_s8_u8(lo), vreinterpretq_s8_u8(hi))
@@ -271,6 +278,7 @@ impl MmlaBlock for Q40 {
     const BIAS: bool = true;
     #[inline]
     unsafe fn load(p: *const u8) -> (int8x16_t, int8x16_t) {
+        // SAFETY: the trait's contract: p is valid for SIZE (Q4_0's 18) bytes, and the load reads p + 2..p + 18
         unsafe {
             let q = vld1q_u8(p.add(2));
             (vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(15))), vreinterpretq_s8_u8(vshrq_n_u8::<4>(q)))
@@ -284,6 +292,7 @@ impl MmlaBlock for Q80 {
     const BIAS: bool = false;
     #[inline]
     unsafe fn load(p: *const u8) -> (int8x16_t, int8x16_t) {
+        // SAFETY: the trait's contract: p is valid for SIZE (34) bytes, and the loads read p + 2..p + 34
         unsafe { (vld1q_s8(p.add(2) as *const i8), vld1q_s8(p.add(18) as *const i8)) }
     }
 }
@@ -296,6 +305,7 @@ impl MmlaBlock for IQ4NL {
     const BIAS: bool = false;
     #[inline]
     unsafe fn load(p: *const u8) -> (int8x16_t, int8x16_t) {
+        // SAFETY: the trait's contract: p is valid for SIZE (IQ4_NL's 18) bytes, and the load reads p + 2..p + 18
         unsafe {
             let lv = vld1q_s8(IQ4NL_LEVELS.as_ptr());
             let q = vld1q_u8(p.add(2));
@@ -314,6 +324,7 @@ impl MmlaBlock for MXFP4 {
     const E8M0: bool = true;
     #[inline]
     unsafe fn load(p: *const u8) -> (int8x16_t, int8x16_t) {
+        // SAFETY: the trait's contract: p is valid for SIZE (MXFP4's 17) bytes, and the load reads p + 1..p + 17
         unsafe {
             let lv = vld1q_s8(crate::MXFP4_LEVELS.as_ptr());
             let q = vld1q_u8(p.add(1));
@@ -445,6 +456,10 @@ pub unsafe fn gemm_mmla_packed<B: MmlaBlock>(
 
 /// gemm_mmla_packed's body: T tiles of 2 rows a pass (rows must be a multiple of 2T).
 #[target_feature(enable = "i8mm")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows.
+/// (The slices' sizes are asserted here.)
 unsafe fn gemm_mmla_tiles<B: MmlaBlock, const T: usize>(
     w: &[u8],
     row_bytes: usize,
@@ -458,6 +473,7 @@ unsafe fn gemm_mmla_tiles<B: MmlaBlock, const T: usize>(
     assert!(nv > 0 && rows.is_multiple_of(2 * T) && row_bytes >= nb * 8 * B::SIZE && pk.len() >= pack_len(nv, nb));
     assert!(w.len() >= rows * row_bytes);
     let np = nv.div_ceil(2);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         // acc[(p * 8 + k) * T + t] is tile t (rows r0 + 2t and r0 + 2t + 1) of pair p at block position k. It lives on
         // the stack for up to 1024 vectors (there is one call per 16-row task, so no allocation each time), and on the
@@ -634,6 +650,10 @@ pub unsafe fn gemm_q4x4(w: &[u8], rows: usize, pk: &[Packed], nv: usize, nb: usi
 
 /// gemm_q4x4's body: Q quads (4Q rows, 2Q tiles) a pass (rows must be a multiple of 4Q).
 #[target_feature(enable = "i8mm")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
+/// is mmla_pack of nv vectors of nb blocks. (w's size is asserted here.)
 unsafe fn gemm_q4x4_tiles<const Q: usize>(
     w: &[u8],
     rows: usize,
@@ -646,6 +666,7 @@ unsafe fn gemm_q4x4_tiles<const Q: usize>(
     let quad = nb * 8 * Q4X4_GROUP;
     assert!(rows.is_multiple_of(4 * Q) && w.len() >= rows / 4 * quad);
     let np = nv.div_ceil(2);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         // acc[(p * 8 + k) * 2Q + t] is tile t of pair p at block position k; it lives on the stack for up to 1024
         // vectors
@@ -752,8 +773,13 @@ pub unsafe fn q4x4_matmul(w: &[u8], rows: usize, x: &[Groups32], nv: usize, y: *
 
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w holds rows / 4 quads of gemm_q4x4's layout for nb blocks; x holds NV vectors of nb
+/// groups; y is valid for writes at v * y_stride + r for every v < NV and r < rows.
 unsafe fn q4x4_pass<const NV: usize>(w: &[u8], rows: usize, x: &[Groups32], nb: usize, y: *mut f32, y_stride: usize) {
     let quad = nb * 8 * Q4X4_GROUP;
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let m15 = vdupq_n_u8(15);
         for r0 in (0..rows).step_by(4) {
@@ -886,6 +912,7 @@ impl X4 for Q4x4 {
     const BIAS: bool = true;
     #[inline(always)]
     unsafe fn ops(g: *const u8, t: usize) -> [int8x16_t; 4] {
+        // SAFETY: the trait's contract: g is valid for GROUP (72) bytes; with t < 2 the loads end by 8 + 32 t + 32 <= 72
         unsafe {
             let (r1, r2) = (vld1q_u8(g.add(8 + 32 * t)), vld1q_u8(g.add(24 + 32 * t)));
             let m15 = vdupq_n_u8(15);
@@ -903,6 +930,7 @@ impl X4 for Q8x4 {
     const BIAS: bool = false;
     #[inline(always)]
     unsafe fn ops(g: *const u8, t: usize) -> [int8x16_t; 4] {
+        // SAFETY: the trait's contract: g is valid for GROUP (136) bytes; with t < 2 the loads end by 8 + 64 t + 64 <= 136
         unsafe {
             let p = g.add(8 + 64 * t) as *const i8;
             [vld1q_s8(p), vld1q_s8(p.add(16)), vld1q_s8(p.add(32)), vld1q_s8(p.add(48))]
@@ -937,6 +965,10 @@ pub unsafe fn gemm_x4<B: X4>(w: &[u8], rows: usize, pk: &[Packed], nv: usize, nb
 
 /// gemm_x4's body: Q quads (4Q rows, 2Q tiles) a pass (rows must be a multiple of 4Q).
 #[target_feature(enable = "i8mm")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
+/// is mmla_pack of nv vectors of nb blocks. (w's size is asserted here.)
 unsafe fn gemm_x4_tiles<B: X4, const Q: usize>(
     w: &[u8],
     rows: usize,
@@ -949,6 +981,7 @@ unsafe fn gemm_x4_tiles<B: X4, const Q: usize>(
     let quad = nb * 8 * B::GROUP;
     assert!(rows.is_multiple_of(4 * Q) && w.len() >= rows / 4 * quad);
     let np = nv.div_ceil(2);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         // acc[(p * 8 + k) * 2Q + t] is tile t of pair p at block position k; it lives on the stack for up to 1024
         // vectors
@@ -1049,6 +1082,10 @@ pub unsafe fn x4_matmul<B: X4>(w: &[u8], rows: usize, x: &[Groups32], nv: usize,
 
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w holds rows / 4 quads of B's layout for nb blocks; x holds NV vectors of nb groups; y is
+/// valid for writes at v * y_stride + r for every v < NV and r < rows.
 unsafe fn x4_pass<B: X4, const NV: usize>(
     w: &[u8],
     rows: usize,
@@ -1058,6 +1095,7 @@ unsafe fn x4_pass<B: X4, const NV: usize>(
     y_stride: usize,
 ) {
     let quad = nb * 8 * B::GROUP;
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r0 in (0..rows).step_by(4) {
             let base = w.as_ptr().add(r0 / 4 * quad);
@@ -1214,7 +1252,11 @@ pub unsafe fn q4_0_dot_rows_var(
 /// put together in a general register and moved over whole, because lane loads (LD1 {v.h}[i]) are slower than plain
 /// ones.
 #[inline]
+///
+/// # Safety
+/// p points at 8 whole Q4_0 blocks in a row (8 x 18 bytes); the fp16 scale at the start of each is read.
 pub(crate) unsafe fn q4_0_scales(p: *const u8) -> (float32x4_t, float32x4_t) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let h = |k: usize| core::ptr::read_unaligned(p.add(k * Q4_0_BLOCK) as *const u16) as u64;
         let w4 = |k: usize| h(k) | h(k + 1) << 16 | h(k + 2) << 32 | h(k + 3) << 48;
@@ -1280,7 +1322,12 @@ pub unsafe fn q4_0_dot_rows1(w: &[u8], row_bytes: usize, rows: usize, x: &[Group
 /// up transposed, so the final adds across rows happen in lanes.
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at R rows row_bytes apart, each holding x.len() * 8 Q4_0 blocks; y is valid for
+/// writes of R values. (pf is a prefetch distance: prefetches are hints, never faults.)
 unsafe fn q4_0_dotr<const R: usize>(w: *const u8, row_bytes: usize, x: &[Groups32], y: *mut f32, pf: usize) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let m15 = vdupq_n_u8(15);
         let mut acc0 = [vdupq_n_f32(0.0); R];
@@ -1384,7 +1431,12 @@ pub unsafe fn q8_0_dot_rows(w: &[u8], row_bytes: usize, rows: usize, x: &[Groups
 /// q8_0_dot_rows' pass: R rows (at w, w + row_bytes, ..) into y[0..R].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at R rows row_bytes apart, each holding x.len() * 8 Q8_0 blocks; y is valid for
+/// writes of R values.
 unsafe fn q8_0_dotr<const R: usize>(w: *const u8, row_bytes: usize, x: &[Groups32], y: *mut f32) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let mut acc0 = [vdupq_n_f32(0.0); R];
         let mut acc1 = [vdupq_n_f32(0.0); R];
@@ -1461,7 +1513,12 @@ pub unsafe fn q4_1_dot_rows(w: &[u8], row_bytes: usize, rows: usize, x: &[Groups
 /// q4_1_dot_rows' pass: R rows (at w, w + row_bytes, ..) into y[0..R].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at R rows row_bytes apart, each holding x.len() * 8 Q4_1 blocks; y is valid for
+/// writes of R values.
 unsafe fn q4_1_dotr<const R: usize>(w: *const u8, row_bytes: usize, x: &[Groups32], y: *mut f32) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let m15 = vdupq_n_u8(15);
         let (mut a0, mut a1) = ([vdupq_n_f32(0.0); R], [vdupq_n_f32(0.0); R]);
@@ -1573,6 +1630,10 @@ pub unsafe fn dm_matmul(
 /// q4_1_matmul' pass: one row (w) against NV vectors (x, nb blocks each) into y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at one row of nb * 8 Q4_1 blocks (Q5_1 with FIVE); x at NV vectors of nb groups,
+/// one after another; y is valid for writes at v * y_stride for every v < NV.
 unsafe fn q4_1_dotv<const NV: usize, const FIVE: bool>(
     w: *const u8,
     x: *const Groups32,
@@ -1580,6 +1641,7 @@ unsafe fn q4_1_dotv<const NV: usize, const FIVE: bool>(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let m15 = vdupq_n_u8(15);
         let bs = if FIVE { Q5_1_BLOCK } else { Q4_1_BLOCK };
@@ -1675,7 +1737,12 @@ pub unsafe fn q8_0_matmul(
 /// q8_0_matmul' pass: one row (w) against NV vectors (x, nb blocks each) into y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at one row of nb * 8 Q8_0 blocks; x at NV vectors of nb groups, one after
+/// another; y is valid for writes at v * y_stride for every v < NV.
 unsafe fn q8_0_dotv<const NV: usize>(w: *const u8, x: *const Groups32, nb: usize, y: *mut f32, y_stride: usize) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let mut acc = [[vdupq_n_f32(0.0); 2]; NV];
         for b in 0..nb {
@@ -1753,7 +1820,12 @@ pub unsafe fn q5_0_matmul(
 /// q5_0_matmul' pass: one row (w) against NV vectors (x, nb blocks each) into y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at one row of nb * 8 Q5_0 blocks; x at NV vectors of nb groups, one after
+/// another; y is valid for writes at v * y_stride for every v < NV.
 unsafe fn q5_0_dotv<const NV: usize>(w: *const u8, x: *const Groups32, nb: usize, y: *mut f32, y_stride: usize) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let (m15, sixteen) = (vdupq_n_u8(15), vdupq_n_u8(16));
         // byte l of a register takes byte l / 8 of qh's low two (weights 0-15) or high two (16-31), and tests bit l % 8
@@ -1847,7 +1919,12 @@ pub unsafe fn iq4nl_dot_rows(w: &[u8], row_bytes: usize, rows: usize, x: &[Group
 /// iq4nl_dot_rows' pass: R rows (at w, w + row_bytes, ..) into y[0..R].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at R rows row_bytes apart, each holding x.len() * 8 IQ4_NL blocks; y is valid for
+/// writes of R values.
 unsafe fn iq4nl_dotr<const R: usize>(w: *const u8, row_bytes: usize, x: &[Groups32], y: *mut f32) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let m15 = vdupq_n_u8(15);
         let lv = vld1q_s8(IQ4NL_LEVELS.as_ptr());
@@ -1983,6 +2060,10 @@ pub unsafe fn q4_0_matmul_var(
 /// y_stride + i] (y already points at vector v0 and the pass's first row).
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at R rows row_bytes apart, each holding nb * 8 Q4_0 blocks; x holds vectors
+/// v0..v0 + V of nb groups (vector v at x[v * nb..]); y is valid for writes at v * y_stride + i for v < V and i < R.
 unsafe fn q4_0_dotrv<const R: usize, const V: usize>(
     w: *const u8,
     row_bytes: usize,
@@ -1992,6 +2073,7 @@ unsafe fn q4_0_dotrv<const R: usize, const V: usize>(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let m15 = vdupq_n_u8(15);
         let mut acc0 = [[vdupq_n_f32(0.0); V]; R];
@@ -2231,7 +2313,11 @@ pub fn pack_q6(x: &[BlockQ8K], nv: usize, out: &mut [PackedQ6]) {
 
 /// One Q6_K block of a row as 16 registers of signed weights (q - 32), where register g holds weights 16g..16g+15.
 #[inline]
+///
+/// # Safety
+/// blk points at one whole Q6_K block (210 bytes); its low bits (0..128) and high bits (128..192) are read.
 unsafe fn q6k_unpack(blk: *const u8, q: &mut [int8x16_t; 16]) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let (m4, m2, c32) = (vdupq_n_u8(15), vdupq_n_u8(3), vdupq_n_s8(32));
         for n in 0..2 {
@@ -2330,6 +2416,10 @@ pub unsafe fn q45k_matmul(
 /// q45k_matmul' pass: one row (w) against NV vectors (x, nb blocks each) into y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at one row of nb Q4_K blocks (Q5_K with FIVE); x at NV vectors of nb blocks, one
+/// after another; y is valid for writes at v * y_stride for every v < NV.
 unsafe fn q45k_vec_dot<const NV: usize, const FIVE: bool>(
     w: *const u8,
     x: *const BlockQ8K,
@@ -2337,6 +2427,7 @@ unsafe fn q45k_vec_dot<const NV: usize, const FIVE: bool>(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let (m4, one) = (vdupq_n_u8(15), vdupq_n_u8(1));
         let bs = if FIVE { Q5_K_BLOCK } else { Q4_K_BLOCK };
@@ -2441,7 +2532,12 @@ pub unsafe fn q3k_matmul(
 /// q3k_matmul' pass: one row (w) against NV vectors (x, nb blocks each) into y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at one row of nb Q3_K blocks; x at NV vectors of nb blocks, one after another; y
+/// is valid for writes at v * y_stride for every v < NV.
 unsafe fn q3k_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize, y: *mut f32, y_stride: usize) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let (three, one) = (vdupq_n_u8(3), vdupq_n_u8(1));
         let mut acc = [0f32; NV];
@@ -2531,7 +2627,12 @@ pub unsafe fn iq4xs_matmul(
 /// iq4xs_matmul' pass: one row (w) against NV vectors (x, nb blocks each) into y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at one row of nb IQ4_XS blocks; x at NV vectors of nb blocks, one after another;
+/// y is valid for writes at v * y_stride for every v < NV.
 unsafe fn iq4xs_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize, y: *mut f32, y_stride: usize) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let (m4, lv) = (vdupq_n_u8(15), vld1q_s8(crate::IQ4_LEVELS.as_ptr()));
         let mut acc = [0f32; NV];
@@ -2606,7 +2707,12 @@ pub unsafe fn iq3s_matmul(
 /// iq3s_matmul' pass: one row (w) against NV vectors (x, nb blocks each) into y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at one row of nb IQ3_S blocks; x at NV vectors of nb blocks, one after another; y
+/// is valid for writes at v * y_stride for every v < NV.
 unsafe fn iq3s_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize, y: *mut f32, y_stride: usize) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         // a sign byte spread over its 8 weights: byte l takes byte l / 8 and tests bit l % 8
         const SPREAD: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
@@ -2676,10 +2782,15 @@ pub unsafe fn iq3xxs_lay_matmul(lay: &[u8], rows: usize, x: &[BlockQ8K], nv: usi
 
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; y is valid for writes at v * y_stride + r for every v < nv and r < rows. (The slices'
+/// sizes are asserted here.)
 unsafe fn lay_matmul_t<const T: u32>(lay: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y: *mut f32, y_stride: usize) {
     let nb = x.len() / nv.max(1);
     let rb = nb * IQ3S_LAY_BLOCK;
     assert!((1..=3).contains(&nv) && x.len() == nv * nb && rows.is_multiple_of(4) && lay.len() >= rows * rb);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r in 0..rows {
             let (wr, yr) = (lay.as_ptr().add(r * rb), y.add(r));
@@ -2696,6 +2807,10 @@ unsafe fn lay_matmul_t<const T: u32>(lay: &[u8], rows: usize, x: &[BlockQ8K], nv
 /// each) into y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at one laid-out row of nb IQ3S_LAY_BLOCK blocks (IQ3_S, or IQ3_XXS with T 18); x
+/// at NV vectors of nb blocks, one after another; y is valid for writes at v * y_stride for every v < NV.
 unsafe fn iq3s_lay_dotv<const NV: usize, const T: u32>(
     w: *const u8,
     x: *const BlockQ8K,
@@ -2703,6 +2818,7 @@ unsafe fn iq3s_lay_dotv<const NV: usize, const T: u32>(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let levels = if T == 18 { IQ3XXS_LAY_LEVELS.as_ptr() } else { IQ3S_LAY_LEVELS.as_ptr() };
         let (m4, lv) = (vdupq_n_u8(15), vld1q_s8(levels));
@@ -2809,6 +2925,10 @@ pub unsafe fn iqg_matmul(
 /// iqg_matmul's pass: one row (w) of type T against NV vectors (x, nb blocks each) into y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at one row of nb blocks of type T; x at NV vectors of nb blocks, one after
+/// another; y is valid for writes at v * y_stride for every v < NV.
 unsafe fn iqg_dotv<const NV: usize, const T: u32>(
     w: *const u8,
     x: *const BlockQ8K,
@@ -2816,6 +2936,7 @@ unsafe fn iqg_dotv<const NV: usize, const T: u32>(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let bb = crate::iqg_block_bytes(T);
         let mut acc = [0f32; NV];
@@ -2853,7 +2974,11 @@ unsafe fn iqg_dotv<const NV: usize, const T: u32>(
 /// 32g..32g+15 and 32g+16..32g+31, formed as iqg_dotv / iq3s_dotv form them; IQ1_M's are eight times the weight) and
 /// the scale of each of the two runs of 16.
 #[inline(always)]
+///
+/// # Safety
+/// bs is one whole block of type T and g < 8 (the group's bytes and its grid entries are read).
 unsafe fn iqg_group_regs<const T: u32>(bs: &[u8], g: usize) -> ([int8x16_t; 2], [i32; 2]) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         const SPREAD: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
         const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
@@ -3033,6 +3158,10 @@ pub unsafe fn gemm_iq3xxs_lay(
 
 #[target_feature(enable = "i8mm")]
 #[allow(clippy::too_many_arguments)]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
+/// is pack_q6 of nv vectors of nb blocks. (w's size is asserted here.)
 unsafe fn gemm_iqg_t<const T: u32>(
     w: &[u8],
     row_bytes: usize,
@@ -3055,6 +3184,7 @@ unsafe fn gemm_iqg_t<const T: u32>(
     assert!(nv > 0 && rows.is_multiple_of(4) && row_bytes >= nb * bb && pk.len() >= pack_q6_len(nv, nb));
     assert!(w.len() >= rows * row_bytes);
     let np = nv.div_ceil(2);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         // acc[p * 2 + t] is tile t (rows r0 + 2t and r0 + 2t + 1) of pair p, lanes [r_i v0, r_i v1, r_j v0, r_j v1]
         let mut stack = core::mem::MaybeUninit::<[float32x4_t; 128]>::uninit();
@@ -3254,7 +3384,12 @@ pub unsafe fn iq4nl_matmul(
 /// iq4nl_matmul' pass: one row (w) against NV vectors (x, nb blocks each) into y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at one row of nb * 8 IQ4_NL blocks; x at NV vectors of nb groups, one after
+/// another; y is valid for writes at v * y_stride for every v < NV.
 unsafe fn iq4nl_dotv<const NV: usize>(w: *const u8, x: *const Groups32, nb: usize, y: *mut f32, y_stride: usize) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let m15 = vdupq_n_u8(15);
         let lv = vld1q_s8(IQ4NL_LEVELS.as_ptr());
@@ -3330,8 +3465,13 @@ pub unsafe fn mxfp4_matmul(
 /// mxfp4_matmul's pass: one row (w) against NV vectors (x, nb groups of 256 each) into y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at one row of nb * 8 MXFP4 blocks; x at NV vectors of nb groups, one after
+/// another; y is valid for writes at v * y_stride for every v < NV.
 unsafe fn mxfp4_dotv<const NV: usize>(w: *const u8, x: *const Groups32, nb: usize, y: *mut f32, y_stride: usize) {
     const B: usize = crate::MXFP4_BLOCK;
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let m15 = vdupq_n_u8(15);
         let lv = vld1q_s8(crate::MXFP4_LEVELS.as_ptr());
@@ -3369,7 +3509,12 @@ unsafe fn mxfp4_dotv<const NV: usize>(w: *const u8, x: *const Groups32, nb: usiz
 /// q6k_dot_rows' pass: R rows (at w, w + row_bytes, ..) into y[0..R].
 #[inline]
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at R rows row_bytes apart, each holding x.len() Q6_K blocks; y is valid for
+/// writes of R values.
 unsafe fn q6k_dotr<const R: usize>(w: *const u8, row_bytes: usize, x: &[BlockQ8K], y: *mut f32) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let mut acc = [0f32; R];
         for (b, xb) in x.iter().enumerate() {
@@ -3543,7 +3688,11 @@ pub fn pack_k(x: &[BlockQ8K], nv: usize, out: &mut [PackedK]) {
 /// One Q4_K (FIVE = false) or Q5_K block of a row as 16 registers of weights (0..15, or 0..31), where register g holds
 /// weights 16g..16g+15. This is q45k_vec_dot's unpacking, with sub-block k in registers 2k and 2k + 1.
 #[inline]
+///
+/// # Safety
+/// blk points at one whole Q4_K block (144 bytes), or with FIVE one Q5_K block (176 bytes).
 unsafe fn q45k_unpack<const FIVE: bool>(blk: *const u8, q: &mut [int8x16_t; 16]) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let (m4, one) = (vdupq_n_u8(15), vdupq_n_u8(1));
         let qs = blk.add(if FIVE { 48 } else { 16 });
@@ -3602,6 +3751,10 @@ pub unsafe fn gemm_q45k(
 
 #[target_feature(enable = "i8mm")]
 #[allow(clippy::too_many_arguments)]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
+/// is pack_k of nv vectors of nb blocks. (w's size is asserted here.)
 unsafe fn gemm_q45k_t<const FIVE: bool>(
     w: &[u8],
     row_bytes: usize,
@@ -3616,6 +3769,7 @@ unsafe fn gemm_q45k_t<const FIVE: bool>(
     assert!(nv > 0 && rows.is_multiple_of(4) && row_bytes >= nb * bs && pk.len() >= pack_k_len(nv, nb));
     assert!(w.len() >= rows * row_bytes);
     let np = nv.div_ceil(2);
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         // acc / accm[p * 2 + t] is tile t (rows r0 + 2t and r0 + 2t + 1) of pair p, with the lanes [r_i v0, r_i v1, r_j
         // v0, r_j v1]
@@ -3700,7 +3854,11 @@ pub use crate::lay::{Q3_LAY_BYTES, Q6_LAY_BYTES, q3k_lay4, q6_lay4, q45k_lay_byt
 /// Q5_K: each operand's fifth bit (bit 4) is ORed in from the sub-block's fifth-bit register h (tile t's operand n is
 /// in bit n + 4t of each byte).
 #[inline(always)]
+///
+/// # Safety
+/// None beyond its arguments: it works on registers and the array it is given.
 unsafe fn fifth(o: &mut [uint8x16_t; 4], h: uint8x16_t, t: usize, b16: uint8x16_t) {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let f = if t == 0 {
             [vshlq_n_u8::<4>(h), vshlq_n_u8::<3>(h), vshlq_n_u8::<2>(h), vshlq_n_u8::<1>(h)]
@@ -3803,6 +3961,10 @@ pub unsafe fn q45k_lay_matmul(
 }
 
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w holds rows / 4 quads of q45k_lay4's layout for nb blocks; x holds NV vectors of nb
+/// blocks; y is valid for writes at v * y_stride + r for every v < NV and r < rows.
 unsafe fn q45k_lay_pass<const FIVE: bool, const NV: usize>(
     w: &[u8],
     rows: usize,
@@ -3813,6 +3975,7 @@ unsafe fn q45k_lay_pass<const FIVE: bool, const NV: usize>(
 ) {
     let lb = q45k_lay_bytes(FIVE);
     let quad = nb * lb;
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let (m15, b16) = (vdupq_n_u8(15), vdupq_n_u8(16));
         for r0 in (0..rows).step_by(4) {
@@ -3876,6 +4039,10 @@ unsafe fn q45k_lay_pass<const FIVE: bool, const NV: usize>(
 
 /// gemm_q45k_lay's body: Q quads (4Q rows, 2Q tiles) a pass (rows must be a multiple of 4Q).
 #[target_feature(enable = "i8mm")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
+/// is pack_k of nv vectors of nb blocks. (w's size is asserted here.)
 unsafe fn gemm_q45k_lay_t<const FIVE: bool, const Q: usize>(
     w: &[u8],
     rows: usize,
@@ -3892,6 +4059,7 @@ unsafe fn gemm_q45k_lay_t<const FIVE: bool, const Q: usize>(
     static PANEL: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::switches::num("TORC_KMM_PANEL").unwrap_or(16));
     let panel = if *PANEL == 0 { np } else { (*PANEL).min(np) };
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         // acc / accm[p * 2Q + t] cover all the pairs, and the block's integer sums isum / imin[(p - p0) * 2Q + t] cover
         // the panel's pairs. They live on the stack for up to 1024 vectors, and on the heap beyond that
@@ -4012,7 +4180,11 @@ unsafe fn gemm_q45k_lay_t<const FIVE: bool, const Q: usize>(
 
 /// Group g's two A operands for tile t, from a q6_lay4 block g0 (signed, q - 32).
 #[inline(always)]
+///
+/// # Safety
+/// g0 points at one whole q6_lay4 block (repack.rs), g < 16 and t < 2.
 unsafe fn q6_lay_ops(g0: *const u8, g: usize, t: usize) -> [int8x16_t; 2] {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let (m15, m48, c32) = (vdupq_n_u8(15), vdupq_n_u8(48), vdupq_n_s8(32));
         let r = vld1q_u8(g0.add(72 + (2 * g + t) * 16));
@@ -4031,7 +4203,11 @@ unsafe fn q6_lay_ops(g0: *const u8, g: usize, t: usize) -> [int8x16_t; 2] {
 /// Group g's two A operands for tile t, from a q3k_lay4 block g0 (signed, the source's value: the low bits, less 4
 /// where the block's bit says so).
 #[inline(always)]
+///
+/// # Safety
+/// g0 points at one whole q3k_lay4 block (repack.rs), g < 16 and t < 2.
 unsafe fn q3_lay_ops(g0: *const u8, g: usize, t: usize) -> [int8x16_t; 2] {
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         let (m3, m4) = (vdupq_n_u8(3), vdupq_n_u8(4));
         let r = vld1q_u8(g0.add(72 + 16 * g));
@@ -4080,6 +4256,10 @@ pub unsafe fn gemm_q6_lay(w: &[u8], rows: usize, pk: &[PackedQ6], nv: usize, nb:
 /// gemm_q6_lay (Q3 = false) and gemm_q3_lay (Q3 = true): their layouts keep the d values, the scales and the groups of
 /// 16 weights in the same places, and differ in the operands' bits.
 #[target_feature(enable = "i8mm")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
+/// is pack_q6 of nv vectors of nb blocks. (The sizes are asserted here.)
 unsafe fn gemm_lay16<const Q3: bool>(
     w: &[u8],
     rows: usize,
@@ -4094,6 +4274,7 @@ unsafe fn gemm_lay16<const Q3: bool>(
     static MIN8: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::switches::num("TORC_KMM8_MIN").unwrap_or(8));
     let r8 = if nv >= *MIN8 { rows / 8 * 8 } else { 0 };
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         if r8 > 0 {
             gemm_q6_lay_t::<2, Q3>(w, r8, pk, nv, nb, y, y_stride);
@@ -4106,6 +4287,10 @@ unsafe fn gemm_lay16<const Q3: bool>(
 
 /// gemm_lay16's body: Q quads (4Q rows, 2Q tiles) a pass (rows must be a multiple of 4Q).
 #[target_feature(enable = "i8mm")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
+/// is pack_q6 of nv vectors of nb blocks. (w's size is asserted here.)
 unsafe fn gemm_q6_lay_t<const Q: usize, const Q3: bool>(
     w: &[u8],
     rows: usize,
@@ -4122,6 +4307,7 @@ unsafe fn gemm_q6_lay_t<const Q: usize, const Q3: bool>(
     static PANEL: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::switches::num("TORC_KMM_PANEL").unwrap_or(16));
     let panel = if *PANEL == 0 { np } else { (*PANEL).min(np) };
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         // acc[p * 2Q + t] covers all the pairs, and the block's integer sums isum[(p - p0) * 2Q + t] cover the panel's
         // pairs. They live on the stack for up to 1024 vectors, and on the heap beyond that
@@ -4256,6 +4442,10 @@ pub unsafe fn q3k_lay_matmul(w: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y
 
 /// q6_lay_matmul's pass (Q3 = false) and q3k_lay_matmul's (Q3 = true).
 #[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w holds rows / 4 quads of q6_lay4's (or with Q3 q3k_lay4's) layout for nb blocks; x holds
+/// NV vectors of nb blocks; y is valid for writes at v * y_stride + r for every v < NV and r < rows.
 unsafe fn q6_lay_pass<const NV: usize, const Q3: bool>(
     w: &[u8],
     rows: usize,
@@ -4266,6 +4456,7 @@ unsafe fn q6_lay_pass<const NV: usize, const Q3: bool>(
 ) {
     let lb = if Q3 { Q3_LAY_BYTES } else { Q6_LAY_BYTES };
     let quad = nb * lb;
+    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         for r0 in (0..rows).step_by(4) {
             let base = w.as_ptr().add(r0 / 4 * quad);

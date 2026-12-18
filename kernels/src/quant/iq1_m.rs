@@ -27,10 +27,12 @@ fn dot_half(w: &[i8], a: &[i8]) -> i32 {
     {
         assert!(w.len() >= 16 && a.len() >= 16);
         // SAFETY: the kernel reads 16 bytes of each, which w and a hold (asserted); NEON is baseline on aarch64
-        return unsafe { crate::neon::dot_w16(w.as_ptr(), a.as_ptr()) };
+        unsafe { crate::neon::dot_w16(w.as_ptr(), a.as_ptr()) }
     }
     #[cfg(not(target_arch = "aarch64"))]
-    super::dots::dot_w16(w, a)
+    {
+        super::dots::dot_w16(w, a)
+    }
 }
 
 /// Rows of IQ1_M against nv vectors, portably (ggml's ggml_vec_dot_iq1_m_q8_K): the grid values dot the activations

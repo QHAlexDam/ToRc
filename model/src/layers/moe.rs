@@ -882,6 +882,7 @@ unsafe fn dot_multi_rows(
         // a laid-out copy of these K-quant rows (TORC_KLAY=1) goes through q45k_lay_matmul / q6_lay_matmul /
         // q3k_lay_matmul for 1-3 vectors, and of IQ3_S / IQ3_XXS rows (repack::iq3_nibbles) iq3s_lay_matmul /
         // iq3xxs_lay_matmul, with the same bits
+        // SAFETY: within dot_multi_rows's contract (its # Safety section), which klay_matmul shares; wr is the rows' bytes
         if matches!(ty, 11..=14 | 18 | 21) && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) } {
             return;
         }
@@ -915,6 +916,7 @@ unsafe fn dot_multi_rows(
             return;
         }
     }
+    // SAFETY: within dot_multi_rows's contract (its # Safety section), which rest_multi shares
     unsafe { rest_multi(ty, w, row_bytes, rows, x, nv, y, y_stride) }
 }
 

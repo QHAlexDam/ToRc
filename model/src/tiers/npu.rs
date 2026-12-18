@@ -550,6 +550,16 @@ mod imp {
                     }
                 }
             }
+            Err(()) if k > 0 && (hot_set || own) => {
+                // say why there are none, or a first start reads as the NPU refusing them
+                let at = crate::ecache::usage_path(&w.file.header.model_id)
+                    .map_or_else(|| "no cache folder".to_string(), |p| p.display().to_string());
+                eprintln!(
+                    "npu: no hot experts: no usage of this model on this machine yet ({at}); they come at the next \
+                     start after some replies, or from TORC_NPU_PROFILE"
+                );
+                k = 0;
+            }
             _ => k = 0,
         }
         // the count asked for, which a profile passes on: not the 0 a first session (no usage file yet) or a refused

@@ -27,6 +27,12 @@ not map a buffer**
   again with half of each layer's hot experts, the most used kept, halving until they fit, then the NPU's other weights
   alone, then the CPU alone. On a running server the pass that was on the NPU fails, and the CPU takes the NPU's work
   from the next pass. Reported by RainerSC, with a clean repro.
+- **NPU: a first start says why it places no hot experts.** Hot experts come from this machine's usage file for the
+  model (or TORC_NPU_PROFILE); with neither, the server now says so and names the path it looked in, instead of starting
+  with none and no message.
+- **Qwen4 files whose n-gram table is in Q4_1 or Q5_1 load.** bartowski's Q4_1, Q5_K_S and Q5_K_M files keep that
+  table in those types and were refused at load (`per_layer_token_embd.weight missing or unexpected`). Found while
+  measuring every quant of the model against its BF16 original.
 - **IQ3 nibble copies:** the room check counts the layers' own IQ3 matrices too, and is made before large pages are set
   aside, so the blocks set aside match what the layers ask for.
 - **TORC_CACHE_MB with something that is not a number** (such as `32GB`) now says so at start instead of being treated

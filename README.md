@@ -169,6 +169,8 @@ experts that don't fit read from the SSDs as they are needed. Up to 131 tokens a
 
 **Every model and machine measured so far, with llama.cpp beside it where it was run: [PERFORMANCE.md](PERFORMANCE.md).**
 
+**How close each quant comes to the BF16 original, in ToRc and in llama.cpp on the same file: [ACCURACY.md](ACCURACY.md).**
+
 <p align="center"><img src="docs/images/two-boxes.jpg" alt="The two Snapdragon X mini PCs, joined by a USB4 cable" width="560"></p>
 
 ToRc's write figures are with its drafts on, which is how it runs by default. llama.cpp is shown without drafts:

@@ -1167,7 +1167,9 @@ impl Ngram {
         let t = w
             .entry("per_layer_token_embd.weight")
             .ok_or_else(|| format::Error("missing per_layer_token_embd".into()))?;
-        if t.n_dims != 2 || t.dims[0] as usize != dim || t.dims[1] < rows || ![20, 8, 2, 6].contains(&t.ty) {
+        // IQ4_NL, Q8_0, Q4_0, Q5_0, Q4_1, Q5_1: rows of 32-weight blocks that dequantize() reads one row at a time
+        // (bartowski's Q4_1 file holds the table in Q4_1, his Q5_K_S / Q5_K_M in Q5_1)
+        if t.n_dims != 2 || t.dims[0] as usize != dim || t.dims[1] < rows || ![20, 8, 2, 6, 3, 7].contains(&t.ty) {
             return err(format!(
                 "per_layer_token_embd.weight missing or unexpected: dims {}x{} ty {2} want dim {dim} rows {rows}",
                 t.dims[0], t.dims[1], t.ty

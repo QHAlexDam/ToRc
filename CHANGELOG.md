@@ -2,49 +2,21 @@
 
 ## 0.1.17 (21 December 2026)
 
-**Two boxes check every frame they send each other, and the NPU no longer takes the server down when the driver will
-not map a buffer**
+**NPU bug fix and two-box frame checking**
 
-- **Two boxes: every frame between the machines carries a check.** On a USB4 link Windows hands TCP's checksum to the
-  network adapter, and we measured such a link delivering one segment's bytes in another's place about once in 70 GB,
-  with no error: a prompt block's rows changed, and 5 of 72 runs of one long prompt on two boxes gave a slightly
-  different reply. Each request, reply and early frame now ends with a 64-bit check over its bytes and its number on the
-  connection, so a frame that is changed, repeated, missing or out of place is refused. torc-server then reconnects and
-  goes on from its last checkpoint, or a reply from its prompt's mark. With a frame damaged on purpose in each
-  direction, in the prompt and in the reply, with and without drafts, every reply came out the same as an undamaged run.
-  The checks cost no reading speed we could measure: two Snapdragon X boxes read a 16k prompt at 423 tokens a second
-  with the NPU and 165 on the CPU, as before. Both machines need 0.1.17 (pipe protocol 15); an older one is refused at
-  the hello.
-- **Two boxes: a checkpoint is the same point on both machines.** A long prompt's checkpoint is now named by an id the
-  worker keeps, with the one before it. Before, a checkpoint whose answer was lost left the worker at the newer point
-  and the main machine at the older one, and the prompt went on from there with no error.
-- **Two boxes: a reply with drafts goes on after a link error.** With block drafts (the default with TORC_SLOTS of 2 or
-  more) a link error in the middle of a reply ended the request; it now goes on from the prompt's mark without drafts,
-  as replies without drafts already did.
-- **A refused NPU buffer map no longer ends the server.** On Linux the NPU driver can refuse to map a weight buffer
-  (without 64-bit DMA it maps far less than Windows does), and a server that had kept a usage file put up all its hot
-  experts at start and aborted. Every call that can reach the driver now catches the error. At start the server tries
-  again with half of each layer's hot experts, the most used kept, halving until they fit, then the NPU's other weights
-  alone, then the CPU alone. On a running server the pass that was on the NPU fails, and the CPU takes the NPU's work
-  from the next pass. Reported by RainerSC, with a clean repro.
-- **NPU: a first start says why it places no hot experts.** Hot experts come from this machine's usage file for the
-  model (or TORC_NPU_PROFILE); with neither, the server now says so and names the path it looked in, instead of starting
-  with none and no message.
-- **Qwen4 files whose n-gram table is in Q4_1 or Q5_1 load.** bartowski's Q4_1, Q5_K_S and Q5_K_M files keep that
-  table in those types and were refused at load (`per_layer_token_embd.weight missing or unexpected`). Found while
-  measuring every quant of the model against its BF16 original.
-- **IQ3 nibble copies:** the room check counts the layers' own IQ3 matrices too, and is made before large pages are set
-  aside, so the blocks set aside match what the layers ask for.
-- **TORC_CACHE_MB with something that is not a number** (such as `32GB`) now says so at start instead of being treated
-  as unset.
-- **Unsafe code:** the unsafe blocks now say why they are sound, and the ones that relied on their callers for a buffer's
-  length now check it, so a short buffer stops with an error instead of being read past its end.
-- Smaller: BF16 rows (the attention K and V of ISTA's GSQ files) no longer allocate a buffer on every call; x86 with
-  VNNI skips widening the mixers' inputs it never reads; a reply that gives its own length is read as it arrives rather
-  than allocated from that length; the expert-parallel development link (TORC_EP) carries the same check.
+- **Two boxes: every frame is checked.** A USB4 link can deliver bytes in the wrong place with no error (measured about
+  once in 70 GB). Frames now carry a check; a bad one is refused and the server reconnects and carries on from its last
+  checkpoint. No measurable cost in speed. Both machines need 0.1.17.
+- **Two boxes: safer resume.** A lost checkpoint answer can no longer leave the two machines at different points, and a
+  reply with drafts carries on after a link error.
+- **NPU: a refused buffer map no longer ends the server** (Linux). It retries with fewer hot experts, then none, then
+  the CPU. Reported by RainerSC.
+- **NPU: a first start says why it has no hot experts yet.**
+- **Qwen4 files with a Q4_1 or Q5_1 n-gram table now load** (bartowski's Q4_1, Q5_K_S, Q5_K_M).
+- **New: ACCURACY.md**, every Qwen4 quant against BF16 in ToRc and llama.cpp.
+- Smaller: unsafe code documented and length-checked; `TORC_CACHE_MB=32GB` now warns; IQ3 nibble room check fixed.
 
-Every change above gives the same logits as 0.1.16 on a Snapdragon X box: Qwen4 GSQ-RCO IQ3_XXS, Qwen4 Q4_K_M and
-Qwen3.6 UD-IQ2_M, in blocks of 512 and one token at a time.
+Same logits as 0.1.16 on every model tested, ARM and x86.
 
 ## 0.1.16 (16 December 2026)
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.17 (December 2026)
+## 0.1.17 (21 December 2026)
 
 **Two boxes check every frame they send each other, and the NPU no longer takes the server down when the driver will
 not map a buffer**

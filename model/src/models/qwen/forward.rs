@@ -441,7 +441,7 @@ impl Model {
         let r = (|| {
             crate::pipe::control_later(s, crate::pipe::OP_BEGIN)?;
             let t0 = std::time::Instant::now();
-            self.hc_embed(tokens)?;
+            self.hc_embed(tokens, pos0)?;
             self.hc_layers(tokens, pos0, 0, s)?;
             self.verify_secs = t0.elapsed().as_secs_f64();
             // each row's top K back where the sampler needs no more (half_topk, as for a single token)
@@ -527,7 +527,7 @@ impl Model {
         if pos >= self.n_ctx {
             return err("position past the context");
         }
-        self.hc_embed(&[token])?;
+        self.hc_embed(&[token], pos)?;
         let s = self.split();
         self.hc_layers(&[token], pos, 0, s)?;
         Ok(self.hcm.as_ref().unwrap().res[..self.hc_width()].to_vec())
@@ -1322,7 +1322,7 @@ impl Model {
                 let pos = pos0 + (b * block) as u32;
                 let t = std::time::Instant::now();
                 let st: &[f32] = if self.hcm.is_some() {
-                    self.hc_embed(ch)?;
+                    self.hc_embed(ch, pos)?;
                     self.hc_layers(ch, pos, 0, s)?;
                     &self.hcm.as_ref().unwrap().res
                 } else {
@@ -1421,7 +1421,7 @@ impl Model {
             return err("position past the context");
         }
         let nl = self.layers.len();
-        self.hc_embed(tokens)?;
+        self.hc_embed(tokens, pos0)?;
         // two machines as a layer pipeline (pipe.rs): this machine's layers, then the worker's and its head
         if let Some(cl) = self.pipe() {
             let s = self.split();
@@ -1613,12 +1613,13 @@ impl Model {
         if self.hcm.is_some() { self.hc_width() } else { self.h.d_model as usize }
     }
 
-    /// The streams of n tokens start as their embeddings (hc copies of each).
-    fn hc_embed(&mut self, tokens: &[u32]) -> Result<()> {
+    /// The streams of n tokens start as their embeddings (hc copies of each), with any vision rows pasted over
+    /// their `<|image_pad|>` positions.
+    fn hc_embed(&mut self, tokens: &[u32], pos0: u32) -> Result<()> {
         let (dm, hc) = (self.h.d_model as usize, self.h.hc as usize);
         let d = hc * dm;
         let n = tokens.len();
-        let Model { w, hcm, .. } = self;
+        let Model { w, hcm, vision_rows, .. } = self;
         let hm = hcm.as_mut().unwrap();
         let emb = w.need("token_embd.weight")?;
         let rb = emb.row_bytes();
@@ -1631,6 +1632,22 @@ impl Model {
             kops::dequantize(emb.t.ty, &emb.data[tok as usize * rb..(tok as usize + 1) * rb], &mut x);
             for s in 0..hc {
                 hm.res[t * d + s * dm..t * d + (s + 1) * dm].copy_from_slice(&x);
+            }
+        }
+        if !vision_rows.is_empty() {
+            let end = pos0 + n as u32;
+            for (start, rows) in vision_rows.iter() {
+                let start = *start;
+                let depth = (rows.len() / dm) as u32;
+                let (s, e) = (start.max(pos0), (start + depth).min(end));
+                for p in s..e {
+                    let (r, dst) = ((p - start) as usize * dm, (p - pos0) as usize * d);
+                    if let Some(src) = rows.get(r..r + dm) {
+                        for st in 0..hc {
+                            hm.res[dst + st * dm..dst + (st + 1) * dm].copy_from_slice(src);
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -2208,6 +2225,15 @@ impl Model {
         let (dm, hc) = (h.d_model as usize, h.hc as usize);
         let (d, nb) = (hc * dm, dm / QK);
         let n = tokens.len();
+        // M-RoPE planes for a prompt that carries pictures (None for every text run); past them, pos_shift carries
+        // the reply positions forward from the grid's longer side.
+        let shift = self.pos_shift;
+        let block_planes: Option<Vec<[u32; 4]>> = self.pos4.as_ref().map(|p| {
+            (pos0..pos0 + n as u32)
+                .map(|q| p.get(q as usize).copied().unwrap_or([(q as i64 + shift) as u32; 4]))
+                .collect()
+        });
+        let rp = self.rope_pos(pos0);
         let Model { w, layers, eng, scratch, hcm, prof, .. } = self;
         let hm = hcm.as_mut().unwrap();
         let mut x = vec![0.0f32; n * dm];
@@ -2216,7 +2242,7 @@ impl Model {
         let half = (h.n_rot / 2) as usize;
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
         if n == 1 {
-            rope_row(&mut cs, &mut sn, pos0, h.n_rot, h.rope_base);
+            rope_row(&mut cs, &mut sn, rp, h.n_rot, h.rope_base);
         }
         use std::time::Instant;
         let mut tm = Instant::now();
@@ -2283,7 +2309,19 @@ impl Model {
                             if n == 1 {
                                 attn_token(w, &h, a, eng, kv, pos0, &cs, &sn, xq.view(), &mut x)?;
                             } else {
-                                crate::attn::attn_block(w, &h, a, eng, kv, pos0, None, &xn, xq.view(), &mut x, n)?;
+                                crate::attn::attn_block(
+                                    w,
+                                    &h,
+                                    a,
+                                    eng,
+                                    kv,
+                                    pos0,
+                                    block_planes.as_deref(),
+                                    &xn,
+                                    xq.view(),
+                                    &mut x,
+                                    n,
+                                )?;
                             }
                             lap(&mut p.attn, &mut tm);
                         }

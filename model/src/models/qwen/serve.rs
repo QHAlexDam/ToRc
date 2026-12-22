@@ -68,6 +68,9 @@ struct Engine {
     marks: Option<[u32; 3]>,
     /// the pictures of the request being served, decoded, in the order the prompt's markers appear in
     pictures: Vec<Vec<u8>>,
+    /// blake3 hash of the pictures baked into the current KV cache (prevents same-sized images from aliasing on
+    /// identical `<|image_pad|>` token IDs)
+    pic_hash: Option<[u8; 32]>,
     /// the tokens of the states saved on disk (markfile::index): system prompts, and chats that were left for another
     saved: Vec<Vec<u32>>,
     /// how many requests the current sequence has had (1 for a one-shot request; 2 or more for a chat past its first
@@ -656,19 +659,42 @@ impl Engine {
         // error leaves this machine's DeltaNet layers mid-prompt) and the system prompt's mark is taken
         // from here on the request changes the model's state, so an error after this point resets it (see run)
         self.touched = true;
-        let seen_ok = !self.seen.is_empty() && ids.len() > self.seen.len() && ids[..self.seen.len()] == self.seen[..];
-        let mark_ok = self.mark.as_ref().is_some_and(|(mt, _)| bt.len() >= mt.len() && bt[..mt.len()] == mt[..]);
+        let pic_hash = if self.pictures.is_empty() {
+            None
+        } else {
+            let mut h = blake3::Hasher::new();
+            for p in &self.pictures {
+                h.update(&(p.len() as u64).to_le_bytes());
+                h.update(p);
+            }
+            Some(*h.finalize().as_bytes())
+        };
+        let pic_same = pic_hash == self.pic_hash;
+        if !pic_same {
+            self.seen.clear();
+            self.mark = None;
+            self.sysmark = None;
+            self.pic_hash = pic_hash;
+        }
+        let seen_ok =
+            pic_same && !self.seen.is_empty() && ids.len() > self.seen.len() && ids[..self.seen.len()] == self.seen[..];
+        let mark_ok =
+            pic_same && self.mark.as_ref().is_some_and(|(mt, _)| bt.len() >= mt.len() && bt[..mt.len()] == mt[..]);
         // the longest saved state this prompt begins with. It is preferred over the system prompt's mark in RAM when it
         // saves more than a second of reading (a chat coming back)
-        let best_disk =
-            self.saved.iter().filter(|t| t.len() < bt.len() && bt[..t.len()] == t[..]).map(|t| t.len()).max();
-        let sys_ok = self.sysmark.as_ref().is_some_and(|(smt, _)| {
-            bt.len() > smt.len()
-                && bt[..smt.len()] == smt[..]
-                && self.seen.len() >= smt.len()
-                && self.seen[..smt.len()] == smt[..]
-                && best_disk.is_none_or(|d| d <= smt.len() + 512)
-        });
+        let best_disk = if pic_hash.is_some() {
+            None
+        } else {
+            self.saved.iter().filter(|t| t.len() < bt.len() && bt[..t.len()] == t[..]).map(|t| t.len()).max()
+        };
+        let sys_ok = pic_same
+            && self.sysmark.as_ref().is_some_and(|(smt, _)| {
+                bt.len() > smt.len()
+                    && bt[..smt.len()] == smt[..]
+                    && self.seen.len() >= smt.len()
+                    && self.seen[..smt.len()] == smt[..]
+                    && best_disk.is_none_or(|d| d <= smt.len() + 512)
+            });
         if !seen_ok && !mark_ok {
             // a conversation is being left; one-shot requests are not saved on the way out
             if self.turns >= 2 {
@@ -1588,6 +1614,7 @@ pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n: usize) -> Vec
             tower: lead.tower.clone(),
             marks: lead.marks,
             pictures: Vec::new(),
+            pic_hash: None,
             saved: Vec::new(),
             turns: 0,
             touched: false,
@@ -1710,6 +1737,7 @@ fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
         tower: tower.map(Arc::new),
         marks,
         pictures: Vec::new(),
+        pic_hash: None,
         saved: Vec::new(),
         turns: 0,
         touched: false,
